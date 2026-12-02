@@ -463,7 +463,13 @@ def purge_old_trash(uid: str, days: int = 30, max_docs: int = 25) -> int:
         coll = fs_db.collection("users").document(uid).collection("emails")
         for doc in coll.where("folder", "==", "trash").stream():
             data = doc.to_dict() or {}
-            stamp = data.get("createdAt") or ""
+            # The 30 days start when the mail went into Trash, not when it arrived. Using
+            # the arrival time deleted a mail trashed today because it was received last
+            # month, which is not what the Terms promise.
+            stamp = data.get("trashedAt")
+            if not stamp:
+                # Nothing says when it was trashed, so nothing is deleted early.
+                continue
             try:
                 when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
             except Exception:
