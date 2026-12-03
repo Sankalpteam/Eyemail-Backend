@@ -233,7 +233,13 @@ def send_via_brevo(sender_name: str, sender_email: str, to_email: str, subject: 
     }
     resp = requests.post("https://api.brevo.com/v3/smtp/email", json=brevo_payload, headers=headers, timeout=15)
     if resp.status_code not in (200, 201, 202):
-        raise HTTPException(status_code=502, detail=f"Brevo delivery failed: {resp.text}")
+        # The provider's own words are for the log, not for the person sending mail: they
+        # carry ids and field names that mean nothing to them.
+        print(f"[send] brevo refused {resp.status_code}: {resp.text[:400]}", flush=True)
+        raise HTTPException(
+            status_code=502,
+            detail="The mail could not be handed to the sending service. Try again in a moment.",
+        )
 
 
 class RateLimited(Exception):
@@ -1040,7 +1046,16 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
                 raise HTTPException(status_code=404, detail=f"Address {addr} does not exist.")
 
             target_user_ref = rtdb.reference(f"users/{user_node(target_uid)}")
-            target_used = int((target_user_ref.get() or {}).get("storageUsedBytes", 0))
+            target_profile = target_user_ref.get() or {}
+            target_used = int(target_profile.get("storageUsedBytes", 0))
+            # A full mailbox must behave the same whether the mail comes from outside or
+            # from another Eyemail address, or the quota means nothing.
+            _t_used, _t_limit, target_full = storage_state(target_profile)
+            if target_full:
+                raise HTTPException(
+                    status_code=507,
+                    detail=f"The mailbox {addr} is full, so the mail was not delivered.",
+                )
 
             store_message(target_uid, "inbox", False, addr)
             target_user_ref.update({"storageUsedBytes": target_used + msg_size})
