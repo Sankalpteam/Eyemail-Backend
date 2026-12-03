@@ -79,6 +79,10 @@ class RegisterMailboxRequest(BaseModel):
     username: str
     name: str
     recovery_email: EmailStr
+    # What the person accepted, and when. Optional so an older client still works, but a
+    # signup from the current app or site always carries it.
+    terms_version: str | None = None
+    terms_accepted_at: str | None = None
 
 
 class VerifyLoginOtpRequest(BaseModel):
@@ -427,6 +431,15 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
         "storageLimitBytes": FREE_STORAGE_LIMIT_BYTES,
         "createdAt": now_iso,
     }
+
+    # The agreement, kept as a fact with a date: which words were accepted, and when.
+    # Without this there is no way to answer "I never agreed to that" later.
+    if payload.terms_version or payload.terms_accepted_at:
+        profile_data["terms"] = {
+            "version": (payload.terms_version or "unstated").strip()[:32],
+            "acceptedAt": (payload.terms_accepted_at or now_iso).strip()[:40],
+            "page": f"/settings/terms-of-use/",
+        }
     user_ref.set(profile_data)
 
     # Save Welcome Email in Cloud Firestore
