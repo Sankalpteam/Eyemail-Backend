@@ -522,6 +522,13 @@ def get_user_profile(user=Depends(verify_firebase_user)):
     profile = rtdb.reference(f"users/{user_node(uid)}").get()
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found in Realtime Database")
+
+    # A mailbox made before the limit was stored has no limit field, and the site then
+    # showed "0 GB" and a meter that looked broken. Answer with the numbers always.
+    used, limit, _full = storage_state(profile)
+    profile = dict(profile)
+    profile["storageUsedBytes"] = used
+    profile["storageLimitBytes"] = limit
     return {"profile": profile}
 
 
