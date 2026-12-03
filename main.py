@@ -51,7 +51,10 @@ ALLOWED_ORIGINS = os.environ.get(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in ALLOWED_ORIGINS if origin.strip()],
-    allow_origin_regex=r"https://.*\.github\.io",
+    # The site now lives on a subdomain of indoworkspace.in, and a CORS refusal there looks
+    # like a broken page rather than a permission problem. The pattern covers the domain and
+    # its subdomains, so a new address does not need an environment change to work.
+    allow_origin_regex=r"https://([a-z0-9-]+\.)*(indoworkspace\.in|github\.io)",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
