@@ -472,6 +472,7 @@ def purge_old_trash(uid: str, days: int = 30, max_docs: int = 25) -> int:
     """Delete Trash mail older than `days`. Runs a slice at a time, on read."""
     cutoff = datetime.now(timezone.utc).timestamp() - days * 86400
     removed = 0
+    freed = 0
     try:
         coll = fs_db.collection("users").document(uid).collection("emails")
         for doc in coll.where("folder", "==", "trash").stream():
@@ -488,12 +489,23 @@ def purge_old_trash(uid: str, days: int = 30, max_docs: int = 25) -> int:
             except Exception:
                 continue
             if when < cutoff:
+                # The space comes back too, or a mailbox fills up with mail that no longer
+                # exists and nothing can free it.
+                freed += len((data.get("body") or "").encode()) + len((data.get("subject") or "").encode()) + 256
                 doc.reference.delete()
                 removed += 1
                 if removed >= max_docs:
                     break
     except Exception as error:
         print(f"[trash] purge skipped for {uid}: {error}", flush=True)
+
+    if freed:
+        try:
+            user_ref = rtdb.reference(f"users/{user_node(uid)}")
+            current = int((user_ref.get() or {}).get("storageUsedBytes", 0))
+            user_ref.update({"storageUsedBytes": max(0, current - freed)})
+        except Exception as error:
+            print(f"[trash] storage not released for {uid}: {error}", flush=True)
     return removed
 
 
