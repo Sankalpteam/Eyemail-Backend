@@ -1341,7 +1341,7 @@ def _push_key(uid: str) -> str:
     return hashlib.sha256(uid.encode("utf-8")).hexdigest()[:32]
 
 
-def send_web_push(uid: str, title: str, body: str, url: str = "/web/app.html") -> int:
+def send_web_push(uid: str, title: str, body: str, url: str = "/app.html") -> int:
     """One notification to every browser this account subscribed. Returns how many went."""
     if not push_enabled():
         return 0
@@ -1355,7 +1355,14 @@ def send_web_push(uid: str, title: str, body: str, url: str = "/web/app.html") -
     if not isinstance(stored, dict) or not stored:
         return 0
 
-    payload = _json.dumps({"title": title, "body": body, "url": url})
+    icon = "https://eyemail.indoworkspace.in/branding/app-icons/eyemail-192.png"
+    payload = _json.dumps({
+        "title": title,
+        "body": body,
+        "url": url,
+        "icon": icon,
+        "badge": "https://eyemail.indoworkspace.in/branding/app-icons/eyemail-96.png",
+    })
     sent = 0
     for key, sub in list(stored.items()):
         if not isinstance(sub, dict):
@@ -1414,9 +1421,12 @@ def send_fcm(uid: str, title: str, body: str) -> int:
                     data={"title": title, "body": body},
                     android=messaging.AndroidConfig(
                         priority="high",
+                        ttl=86400,
+                        collapse_key="eyemail_mail",
                         notification=messaging.AndroidNotification(
                             channel_id="eyemail_mail",
                             icon="ic_stat_mail",
+                            tag="eyemail_mail",
                         ),
                     ),
                 )
@@ -1487,9 +1497,12 @@ def fcm_test(user=Depends(verify_firebase_user)):
                     },
                     android=messaging.AndroidConfig(
                         priority="high",
+                        ttl=86400,
+                        collapse_key="eyemail_mail",
                         notification=messaging.AndroidNotification(
                             channel_id="eyemail_mail",
                             icon="ic_stat_mail",
+                            tag="eyemail_mail",
                         ),
                     ),
                 )
