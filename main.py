@@ -1258,6 +1258,18 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     if not target_uid:
         raise HTTPException(status_code=404, detail=f"Mailbox {to_email} does not exist")
 
+    # Cloudflare retries a delivery when the webhook is slow or the connection drops, and
+    # the retry arrived as a second copy of the same mail. One mail, stored once.
+    seen_ref = rtdb.reference(f"users/{user_node(target_uid)}/seen")
+    digest = hashlib.sha256(
+        f"{sender_email}|{to_email}|{subject}|{len(body)}|{body[:200]}".encode("utf-8")
+    ).hexdigest()[:32]
+    seen = seen_ref.get() or {}
+    if isinstance(seen, dict):
+        stamp = seen.get(digest)
+        if stamp and (time.time() - float(stamp)) < 900:
+            return {"status": "duplicate", "to": to_email}
+
     target_user_ref = rtdb.reference(f"users/{user_node(target_uid)}")
     target_profile = target_user_ref.get() or {}
     _used, _limit, target_full = storage_state(target_profile)
@@ -1291,6 +1303,16 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         **({"truncated": True} if truncated else {}),
     })
     target_user_ref.update({"storageUsedBytes": target_used + msg_size})
+
+    # Remember this mail for fifteen minutes, so a retry from the mail service is not
+    # stored a second time. Old entries are dropped on the way.
+    try:
+        keep = {k: v for k, v in (seen if isinstance(seen, dict) else {}).items()
+                if time.time() - float(v) < 3600}
+        keep[digest] = time.time()
+        seen_ref.set(keep)
+    except Exception:
+        pass
 
     # A notification, but only for real mail, never for something filed as junk.
     if target_folder == "inbox":
