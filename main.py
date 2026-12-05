@@ -1182,8 +1182,16 @@ def empty_trash(user=Depends(verify_firebase_user)):
 @app.post("/webhook/inbound")
 async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header(None)):
     """Receives incoming emails forwarded by Cloudflare Email Worker."""
-    data = await request.json()
-    incoming_secret = (x_webhook_secret or data.get("secret") or "").strip()
+    # A body that is not JSON, or JSON that is not an object, used to crash here and come
+    # back as a 500. The mail service retries a 500, so one bad payload became a loop.
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Inbound mail must be JSON.")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Inbound mail must be a JSON object.")
+
+    incoming_secret = str(x_webhook_secret or data.get("secret") or "").strip()
 
     if not WEBHOOK_SECRET or not incoming_secret or not secrets.compare_digest(incoming_secret, WEBHOOK_SECRET):
         raise HTTPException(status_code=403, detail="Unauthorized inbound webhook request")
@@ -1261,13 +1269,23 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     # Cloudflare retries a delivery when the webhook is slow or the connection drops, and
     # the retry arrived as a second copy of the same mail. One mail, stored once.
     seen_ref = rtdb.reference(f"users/{user_node(target_uid)}/seen")
-    digest = hashlib.sha256(
-        f"{sender_email}|{to_email}|{subject}|{len(body)}|{body[:200]}".encode("utf-8")
-    ).hexdigest()[:32]
+    message_id = str(data.get("messageId") or "").strip()
+    if message_id:
+        # The mail says what it is. Two different mails never share this, and a retry
+        # always does, so the answer here is a fact and not a guess.
+        digest = hashlib.sha256(f"id|{message_id}".encode("utf-8")).hexdigest()[:32]
+        window = 6 * 3600
+    else:
+        # No id: fall back to what the mail contains, and keep the window short, because
+        # two identical mails a minute apart are two real mails.
+        digest = hashlib.sha256(
+            f"{sender_email}|{to_email}|{subject}|{len(body)}|{body[:200]}".encode("utf-8")
+        ).hexdigest()[:32]
+        window = 300
     seen = seen_ref.get() or {}
     if isinstance(seen, dict):
         stamp = seen.get(digest)
-        if stamp and (time.time() - float(stamp)) < 900:
+        if stamp and (time.time() - float(stamp)) < window:
             return {"status": "duplicate", "to": to_email}
 
     target_user_ref = rtdb.reference(f"users/{user_node(target_uid)}")
@@ -1308,7 +1326,7 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     # stored a second time. Old entries are dropped on the way.
     try:
         keep = {k: v for k, v in (seen if isinstance(seen, dict) else {}).items()
-                if time.time() - float(v) < 3600}
+                if time.time() - float(v) < 7 * 3600}
         keep[digest] = time.time()
         seen_ref.set(keep)
     except Exception:

@@ -9,13 +9,17 @@
 // Deployed by hand in the Cloudflare dashboard (Email Routing -> Email Workers).
 // A merge to this repository does not publish it.
 
-const MAX_BODY_CHARS = 15000;
+const MAX_BODY_CHARS = 400000;
+const CUT_MARK = "\n\n[This mail was longer than the mailbox accepts. The rest was not stored.]";
 
 export default {
   async email(message, env, ctx) {
     const toAddress = (message.to || "").toLowerCase().trim();
     const fromAddress = (message.from || "").trim();
     const subject = message.headers.get("subject") || "(No Subject)";
+    // Cloudflare hands over the headers of the mail. The message id is unique per mail,
+    // so a retry can be recognised exactly instead of by its words.
+    const messageId = (message.headers.get("message-id") || "").trim();
 
     if (!toAddress.endsWith("@eyemail.in")) {
       message.setReject("Invalid domain");
@@ -47,6 +51,7 @@ export default {
           to: toAddress,
           subject: subject,
           text: bodyText,
+          messageId: messageId,
         }),
       });
     } catch (err) {
@@ -135,5 +140,9 @@ function extractPlainText(raw) {
   }
 
   body = body.replace(/=\r?\n/g, "").replace(/=20/g, " ").replace(/=3D/g, "=");
-  return body.trim().slice(0, MAX_BODY_CHARS);
+  const trimmed = body.trim();
+  // Cut it, but never quietly: the person reading it is told the rest is missing.
+  return trimmed.length > MAX_BODY_CHARS
+    ? trimmed.slice(0, MAX_BODY_CHARS) + CUT_MARK
+    : trimmed;
 }
