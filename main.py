@@ -418,13 +418,28 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
     if (verified.get("recoveryEmail") or "").lower() != recovery_email:
         raise HTTPException(status_code=400, detail="Recovery email does not match the one you verified.")
 
+    # Two people can pick the same name in the same second, and a read-then-write let both
+    # through: the second overwrote the first, and the first person's mail then arrived in
+    # the second person's mailbox. The claim is a transaction so only one can win.
     username_ref = rtdb.reference(f"usernames/{safe_user}")
-    taken = username_ref.get()
-    if taken is not None and resolve_uid(taken) != uid:
-        raise HTTPException(status_code=409, detail=f"{eyemail_address} is already taken.")
 
-    # The index holds one line: the uid. Nothing else is duplicated here.
-    username_ref.set(uid)
+    class _Taken(Exception):
+        pass
+
+    def claim(current):
+        if current is None:
+            return uid
+        if resolve_uid(current) == uid:
+            return uid
+        raise _Taken()
+
+    try:
+        username_ref.transaction(claim)
+    except _Taken:
+        raise HTTPException(status_code=409, detail=f"{eyemail_address} is already taken.")
+    except Exception as exc:
+        print(f"[signup] claim failed for {eyemail_address}: {exc}", flush=True)
+        raise HTTPException(status_code=503, detail="Could not reserve that address just now. Try again.")
 
     # Save user profile & quota in Realtime Database
     # Only what the mail product needs. The address is the uid, so it is stored
@@ -449,7 +464,16 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
             "acceptedAt": (payload.terms_accepted_at or now_iso).strip()[:40],
             "page": f"/settings/terms-of-use/",
         }
-    user_ref.set(profile_data)
+    try:
+        user_ref.set(profile_data)
+    except Exception as exc:
+        print(f"[signup] profile write failed for {eyemail_address}: {exc}", flush=True)
+        try:
+            if resolve_uid(username_ref.get()) == uid:
+                username_ref.delete()
+        except Exception:
+            pass
+        raise HTTPException(status_code=503, detail="Could not create the mailbox just now. Try again.")
 
     # Save Welcome Email in Cloud Firestore
     fs_db.collection("users").document(uid).collection("emails").add({
