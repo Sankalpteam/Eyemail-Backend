@@ -1078,6 +1078,13 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
             "createdAt": now_iso,
         })
 
+    # Same rule for the sender: old Trash is emptied before the mailbox is called full.
+    try:
+        if purge_old_trash(uid):
+            user_data = user_ref.get() or user_data
+    except Exception as exc:
+        print(f"[trash] purge before send failed for {uid}: {exc}", flush=True)
+
     sender_used, sender_limit, sender_full = storage_state(user_data)
     if sender_full:
         raise HTTPException(
@@ -1326,6 +1333,14 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         stamp = seen.get(digest)
         if stamp and (time.time() - float(stamp)) < window:
             return {"status": "duplicate", "to": to_email}
+
+    # Empty the old Trash before asking whether there is room. Otherwise a person who has
+    # not opened the app in weeks keeps mail that the terms say is gone after 30 days, and
+    # their mailbox answers "full" to a sender for no reason.
+    try:
+        purge_old_trash(target_uid)
+    except Exception as exc:
+        print(f"[trash] purge before delivery failed for {target_uid}: {exc}", flush=True)
 
     target_user_ref = rtdb.reference(f"users/{user_node(target_uid)}")
     target_profile = target_user_ref.get() or {}
