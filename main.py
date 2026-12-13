@@ -1041,6 +1041,21 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
     if len(all_recipients) > 20:
         raise HTTPException(status_code=400, detail="Too many recipients (max 20).")
 
+    # An address with no @ used to be handed to the mail provider, which answered with a
+    # raw error about a field the person never typed. Say which address is wrong instead.
+    def looks_like_address(addr: str) -> bool:
+        if addr.count("@") != 1:
+            return False
+        local, _, domain = addr.partition("@")
+        return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
+
+    for addr in all_recipients:
+        if not looks_like_address(addr):
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{addr}' is not a complete address. Check the part after the @.",
+            )
+
     now_iso = datetime.now(timezone.utc).isoformat()
     snippet = re.sub(r"\s+", " ", body)[:120]
     msg_size = len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256
@@ -1067,7 +1082,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
     if sender_full:
         raise HTTPException(
             status_code=507,
-            detail=("Free plan storage is full. Empty Trash or delete some mail, "
+            detail=("Your storage is full. Empty Trash or delete some mail, "
                     "and sending works again."),
         )
 
