@@ -8,7 +8,7 @@ import json as _json
 from email import policy
 from email.parser import Parser
 from email.utils import parseaddr, getaddresses
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
@@ -308,6 +308,30 @@ def count_daily(path: str, daily_limit: int, dry_run: bool = False) -> int:
     except Exception:
         print(f"[limit] could not record {path}", flush=True)
     return 0
+
+
+def prune_daily(uid: str, keep_days: int = 7) -> None:
+    """Drop day counters older than a week.
+
+    Each day wrote one node under usage/daily and nothing ever removed them, so a mailbox
+    that lives for years collected a node per day for every day it existed. The counters
+    are only read for today, so the rest is weight with no purpose.
+    """
+    try:
+        parent = rtdb.reference(usage_path(uid, "daily"))
+        data = parent.get() or {}
+        if not isinstance(data, dict) or len(data) <= keep_days:
+            return
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).strftime("%Y-%m-%d")
+        for key in list(data.keys()):
+            # Only keys that are a date are counters; anything else is left alone.
+            if len(key) == 10 and key[4] == "-" and key < cutoff:
+                try:
+                    rtdb.reference(usage_path(uid, f"daily/{key}")).delete()
+                except Exception:
+                    pass
+    except Exception as exc:
+        print(f"[limit] could not prune daily counters for {uid}: {exc}", flush=True)
 
 
 SPAM_WORDS = (
@@ -1144,6 +1168,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
 
     send_via_brevo(sender_name, sender_email, to_email, subject, body, cc=cc_list, bcc=bcc_list)
     count_daily(usage_path(uid, f"daily/{today_str}"), daily_limit)
+    prune_daily(uid)
 
     store_message(uid, "sent", True, to_email)
     user_ref.update({"storageUsedBytes": current_used + msg_size})
