@@ -2215,6 +2215,38 @@ _MCP_READS = {
 }
 
 
+MCP_DAILY_CALLS = int(os.environ.get("MCP_DAILY_CALLS", "500"))
+
+
+def _mcp_take_call(uid: str) -> bool:
+    """Count this call, and say whether it is allowed.
+
+    A connected app can ask a hundred questions in a minute, and every one of them costs
+    reads. One day's allowance per person keeps one busy app from spending it for everybody,
+    and it is a number the person can be told, not a silent stop.
+    """
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    ref = rtdb.reference(f"users/{user_node(uid)}/mcp/usage/{today}")
+
+    class _Over(Exception):
+        pass
+
+    def bump(current):
+        used = int((current or {}).get("calls", 0) or 0) if isinstance(current, dict) else 0
+        if used >= MCP_DAILY_CALLS:
+            raise _Over()
+        return {"calls": used + 1}
+
+    try:
+        ref.transaction(bump)
+        return True
+    except _Over:
+        return False
+    except Exception:
+        # A counter that cannot be written must not stop the feature.
+        return True
+
+
 def _mcp_remember(uid: str, info: dict):
     """Keep the last call, so "it still fails" can be answered with facts."""
     try:
@@ -2286,6 +2318,13 @@ async def mcp_endpoint(request: Request, token: str = ""):
         })
     except Exception:
         pass
+
+    if not _mcp_take_call(uid):
+        return JSONResponse(
+            status_code=429,
+            content={"error": (f"This connection has used its {MCP_DAILY_CALLS} calls for today. "
+                               "It works again after midnight UTC.")},
+        )
 
     try:
         payload = await request.json()
