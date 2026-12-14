@@ -1064,6 +1064,96 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
     return {"status": "added", "domainInfo": domain_record}
 
 
+class DomainCheckRequest(BaseModel):
+    domain: str
+
+
+def dns_lookup(kind: str, name: str) -> list:
+    """Answers of one DNS record type, or an empty list when the name has none."""
+    try:
+        import dns.resolver  # provided by dnspython
+    except Exception:
+        return []
+    try:
+        answers = dns.resolver.resolve(name, kind, lifetime=5)
+        out = []
+        for answer in answers:
+            if kind == "MX":
+                out.append(str(answer.exchange).rstrip(".").lower())
+            else:
+                out.append(str(answer).replace('"', "").strip())
+        return out
+    except Exception:
+        return []
+
+
+@app.post("/api/domains/check")
+def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_firebase_user)):
+    """Look the domain up for real, and say which record is still missing.
+
+    Until this existed a domain could be added and never became verified, so the records
+    the app showed were never confirmed and mail always left as eyemail.in. The check is
+    what turns a promise into a fact.
+    """
+    uid = user["uid"]
+    domain = payload.domain.strip().lower()
+    safe_dom = rtdb_safe_key(domain)
+    own_ref = rtdb.reference(f"users/{user_node(uid)}/domains/{safe_dom}")
+    record = own_ref.get()
+    if not record:
+        raise HTTPException(status_code=404, detail="Add the domain first.")
+    if str(record.get("ownerUid", uid)) != uid:
+        raise HTTPException(status_code=403, detail="This domain belongs to another account.")
+
+    wanted_token = ""
+    for item in record.get("dnsRecords", []):
+        if item.get("type") == "TXT" and str(item.get("value", "")).startswith("eyemail-verify="):
+            wanted_token = str(item.get("value"))
+            break
+
+    txts = dns_lookup("TXT", domain)
+    mxs = dns_lookup("MX", domain)
+    spfs = [t for t in txts if t.lower().startswith("v=spf1")]
+
+    token_ok = bool(wanted_token) and any(wanted_token in t for t in txts)
+    mx_ok = any(m.endswith("cloudflare.net") or m.endswith("mx.cloudflare.net") for m in mxs)
+    spf_ok = any("brevo" in t.lower() for t in spfs)
+
+    for item in record.get("dnsRecords", []):
+        if item.get("type") == "TXT" and str(item.get("value", "")).startswith("eyemail-verify="):
+            item["status"] = "found" if token_ok else "pending"
+        elif item.get("type") == "MX":
+            item["status"] = "found" if mx_ok else "pending"
+        elif item.get("type") == "TXT" and "spf1" in str(item.get("value", "")).lower():
+            item["status"] = "found" if spf_ok else "pending"
+
+    verified = token_ok and mx_ok and spf_ok
+    record["verified"] = verified
+    record["checkedAt"] = datetime.now(timezone.utc).isoformat()
+    if verified:
+        record["verifiedAt"] = record.get("checkedAt")
+    own_ref.set(record)
+
+    missing = []
+    if not token_ok:
+        missing.append("the verification TXT record")
+    if not mx_ok:
+        missing.append("the MX record")
+    if not spf_ok:
+        missing.append("the SPF record")
+
+    return {
+        "domain": domain,
+        "verified": verified,
+        "missing": missing,
+        "dnsRecords": record.get("dnsRecords", []),
+        # Said plainly, because it is the one step this server cannot do for them.
+        "note": ("Records found. Add this domain in Brevo and authenticate it there, "
+                 "or mail will still leave as eyemail.in.")
+        if verified else "",
+    }
+
+
 # ==============================================================================
 # 5. SEND EMAIL (Firestore Emails + Realtime DB Quota & Routing)
 # ==============================================================================
@@ -1078,6 +1168,19 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
 
     sender_email = user_data.get("email", "").lower()
     sender_name = user_data.get("name", sender_email.split("@")[0])
+
+    # A verified domain is the person's own name on their mail. Until one is verified the
+    # address stays on eyemail.in, which is what actually works today.
+    domains = user_data.get("domains") or {}
+    if isinstance(domains, dict):
+        for _key, dom in domains.items():
+            if not isinstance(dom, dict) or not dom.get("verified"):
+                continue
+            local = sender_email.split("@")[0]
+            candidate = f"{local}@{str(dom.get('domain', '')).lower()}"
+            if "@" in candidate and not candidate.endswith("@"):
+                sender_email = candidate
+                break
     user_plan = user_data.get("plan", "free")
     current_used = int(user_data.get("storageUsedBytes", 0))
 
@@ -1210,7 +1313,19 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
     # Counting before the send meant a Brevo failure burned one of the fifty for nothing.
     count_daily(usage_path(uid, f"daily/{today_str}"), daily_limit, dry_run=True)
 
-    send_via_brevo(sender_name, sender_email, to_email, subject, body, cc=cc_list, bcc=bcc_list)
+    try:
+        send_via_brevo(sender_name, sender_email, to_email, subject, body, cc=cc_list, bcc=bcc_list)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        text = str(exc).lower()
+        if "sender" in text and ("invalid" in text or "not valid" in text or "unauthorized" in text):
+            raise HTTPException(
+                status_code=400,
+                detail=(f"The mail provider will not send from {sender_email} yet. "
+                        "Authenticate the domain at Brevo, then try again."),
+            )
+        raise
     count_daily(usage_path(uid, f"daily/{today_str}"), daily_limit)
     prune_daily(uid)
 
