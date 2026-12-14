@@ -226,6 +226,40 @@ def sweep_pending(max_nodes: int = 20, older_than_seconds: int = 86400) -> int:
     return removed
 
 
+
+def _decode_words(text: str) -> str:
+    """Turn =?UTF-8?B?...?= back into words.
+
+    A mail whose subject or body arrives encoded was stored encoded, so the mailbox showed
+    base64 to the person. This is the one place that undoes it.
+    """
+    if not text or "=?" not in text:
+        return text
+    try:
+        from email.header import decode_header, make_header
+        return str(make_header(decode_header(text)))
+    except Exception:
+        return text
+
+
+def _decode_transfer(text: str, encoding: str = "") -> str:
+    """Undo base64 or quoted-printable, when the part said it was one of those."""
+    enc = (encoding or "").lower()
+    if not text:
+        return text
+    try:
+        if enc == "base64":
+            import base64
+            raw = "".join(text.split())
+            return base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace")
+        if enc == "quoted-printable":
+            import quopri
+            return quopri.decodestring(text.encode("utf-8", "replace")).decode("utf-8", "replace")
+    except Exception:
+        return text
+    return text
+
+
 def rtdb_safe_key(text: str) -> str:
     return text.strip().lower().replace(".", ",")
 
@@ -1455,8 +1489,11 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     _, to_email = parseaddr(to_raw)
     to_email = (to_email or to_raw).strip().lower()
 
-    subject = (data.get("subject") or "(No Subject)").strip()
-    body = (data.get("text") or data.get("body") or "").strip()
+    subject = _decode_words((data.get("subject") or "(No Subject)").strip())
+    body = _decode_transfer(
+        _decode_words((data.get("text") or data.get("body") or "").strip()),
+        str(data.get("transferEncoding") or ""),
+    )
 
     incoming_cc = []
     if raw_email:
@@ -2458,8 +2495,11 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     _, to_email = parseaddr(to_raw)
     to_email = (to_email or to_raw).strip().lower()
 
-    subject = (data.get("subject") or "(No Subject)").strip()
-    body = (data.get("text") or data.get("body") or "").strip()
+    subject = _decode_words((data.get("subject") or "(No Subject)").strip())
+    body = _decode_transfer(
+        _decode_words((data.get("text") or data.get("body") or "").strip()),
+        str(data.get("transferEncoding") or ""),
+    )
 
     incoming_cc = []
     if raw_email:

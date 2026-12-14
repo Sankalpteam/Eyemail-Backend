@@ -12,11 +12,33 @@
 const MAX_BODY_CHARS = 400000;
 const CUT_MARK = "\n\n[This mail was longer than the mailbox accepts. The rest was not stored.]";
 
+
+/** RFC 2047: a subject like =?UTF-8?B?...?= is base64 wrapped in a label. Undo it. */
+function _decodeWords(text) {
+  return String(text || "").replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (m, charset, kind, payload) => {
+    try {
+      let bytes;
+      if (kind.toUpperCase() === "B") {
+        const binary = atob(payload.replace(/\s+/g, ""));
+        bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      } else {
+        const unescaped = payload.replace(/_/g, " ").replace(/=([0-9A-F]{2})/gi, (_x, h) =>
+          String.fromCharCode(parseInt(h, 16)));
+        bytes = new Uint8Array([...unescaped].map((c) => c.charCodeAt(0)));
+      }
+      return new TextDecoder(charset.split("*")[0] || "utf-8").decode(bytes);
+    } catch (_) {
+      return m;
+    }
+  });
+}
+
 export default {
   async email(message, env, ctx) {
     const toAddress = (message.to || "").toLowerCase().trim();
     const fromAddress = (message.from || "").trim();
-    const subject = message.headers.get("subject") || "(No Subject)";
+    const subject = _decodeWords(message.headers.get("subject") || "(No Subject)");
     // Cloudflare hands over the headers of the mail. The message id is unique per mail,
     // so a retry can be recognised exactly instead of by its words.
     const messageId = (message.headers.get("message-id") || "").trim();
@@ -140,6 +162,11 @@ function extractPlainText(raw) {
   }
 
   body = body.replace(/=\r?\n/g, "").replace(/=20/g, " ").replace(/=3D/g, "=");
+  // Any other =XX is quoted printable too, and leaving it shows gibberish to the person.
+  body = body.replace(/=([0-9A-F]{2})/gi, (_m, hex) => {
+    try { return decodeURIComponent("%" + hex); } catch (_) { return _m; }
+  });
+  body = _decodeWords(body);
   const trimmed = body.trim();
   // Cut it, but never quietly: the person reading it is told the rest is missing.
   return trimmed.length > MAX_BODY_CHARS
