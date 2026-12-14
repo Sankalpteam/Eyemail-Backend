@@ -2048,11 +2048,13 @@ async def mcp_endpoint(request: Request, token: str = ""):
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
     uid = _mcp_uid_for(token)
     if not uid:
-        return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
-
-    # A connector that retries should not be answered with a body it cannot use.
-    if (request.headers.get("content-type") or "").lower().startswith("text/plain"):
-        pass
+        # The platform repeats "denied access" and hides this, so the body carries the one
+        # sentence that fixes it.
+        return JSONResponse(
+            status_code=401,
+            content={"error": ("This connector address is not valid any more. Open Eyemail, "
+                               "Settings, Connections, and copy the address shown there.")},
+        )
 
     try:
         payload = await request.json()
