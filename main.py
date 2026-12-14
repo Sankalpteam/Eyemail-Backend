@@ -1974,7 +1974,16 @@ def _mcp_draft(uid: str, to: str, subject: str, body: str):
         "updatedAt": now_iso,
         "preparedBy": "connected app",
     })
-    # The queue the person sees. Nothing leaves until they press Send.
+    # One waiting entry per draft. Two calls that produce the same draft would otherwise
+    # show the same mail twice in the bar, which reads like two mails.
+    try:
+        existing = rtdb.reference(f"users/{user_node(uid)}/mcp/approvals").get() or {}
+        for key, item in (existing.items() if isinstance(existing, dict) else []):
+            if isinstance(item, dict) and item.get("draftId") == getattr(ref, "id", "") and item.get("status") == "waiting":
+                return True
+    except Exception:
+        pass
+
     rtdb.reference(f"users/{user_node(uid)}/mcp/approvals/{secrets.token_hex(6)}").set({
         "to": to,
         "subject": subject,
