@@ -2148,11 +2148,28 @@ def _mcp_set_read(uid: str, mail_ids: list, read: bool):
 
 
 def _mcp_labels(uid: str):
+    """The label names, kept on the account.
+
+    Collecting them by reading every mail cost one read per mail, every time it was asked.
+    The list is written down once and kept up to date when a label is added, so this is a
+    single read after the first time.
+    """
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/labels").get()
+    if isinstance(stored, dict) and stored:
+        return sorted(k for k in stored.keys() if k)
+
+    # First time only: look at one page of mail, and write down what it carries.
     found = set()
-    coll = fs_db.collection("users").document(uid).collection("emails")
-    for doc in coll.stream():
-        for label in (doc.to_dict() or {}).get("labels") or []:
+    for data in _mcp_recent(uid):
+        for label in (data.get("labels") or []):
             found.add(str(label))
+    if found:
+        try:
+            rtdb.reference(f"users/{user_node(uid)}/mcp/labels").set(
+                {name: True for name in sorted(found)}
+            )
+        except Exception:
+            pass
     return sorted(found)
 
 
@@ -2165,6 +2182,11 @@ def _mcp_add_label(uid: str, mail_id: str, label: str):
     if label not in current:
         current.append(label)
         ref.update({"labels": current})
+    # The list on the account follows, so nobody has to read every mail to find it again.
+    try:
+        rtdb.reference(f"users/{user_node(uid)}/mcp/labels/{label}").set(True)
+    except Exception:
+        pass
     return True
 
 
