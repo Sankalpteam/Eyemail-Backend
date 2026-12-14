@@ -2394,7 +2394,21 @@ async def mcp_debug(token: str):
             "hint": "This address is not one of ours any more. Copy the one in Settings, Connections.",
         })
     last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
-    return {"addressLive": True, "lastCall": last}
+    # Which mailbox this address reads, and what it can see. Enough to compare with what the
+    # app shows, without printing the whole account id.
+    seen = {}
+    try:
+        coll = fs_db.collection("users").document(uid).collection("emails")
+        for doc in coll.limit(500).stream():
+            folder = str((doc.to_dict() or {}).get("folder") or "?")
+            seen[folder] = seen.get(folder, 0) + 1
+    except Exception as exc:
+        seen = {"error": str(exc)[:80]}
+    return {
+        "addressLive": True,
+        "lastCall": last,
+        "mailbox": {"uidTail": uid[-4:], "visible": seen},
+    }
 
 
 @app.get("/api/mcp/health")
