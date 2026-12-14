@@ -1365,6 +1365,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
     # Counting before the send meant a Brevo failure burned one of the fifty for nothing.
     count_daily(usage_path(uid, f"daily/{today_str}"), daily_limit, dry_run=True)
 
+    body = _clean_outgoing(body)
     try:
         send_via_brevo(sender_name, sender_email, to_email, subject, body, cc=cc_list, bcc=bcc_list)
     except HTTPException:
@@ -1996,6 +1997,10 @@ def _mcp_mail(uid: str, mail_id: str):
         return None
     data = doc.to_dict() or {}
     data["id"] = doc.id
+    # A mail stored before the decoding fix still holds its base64. Decode on the way out, so
+    # it is read as words and, more important, quoted as words when someone replies to it.
+    data["subject"] = _decode_words(str(data.get("subject") or ""))
+    data["body"] = _decode_words(str(data.get("body") or ""))
     return data
 
 
@@ -2024,6 +2029,23 @@ def _mcp_storage(uid: str):
     return storage_state(profile)
 
 
+def _clean_outgoing(body: str) -> str:
+    """Nothing encoded leaves this mailbox.
+
+    A reply that quotes an old mail would otherwise carry its base64 to the person receiving
+    it, which is what happened. This is the last gate before anything is sent.
+    """
+    text = _decode_words(body or "")
+    # A block of pure base64 is the quoted original, and it can be decoded whole.
+    for marker in ("---------- Original ----------",):
+        if marker in text:
+            head, tail = text.split(marker, 1)
+            plain = _decode_transfer(tail.strip(), "base64")
+            if plain and plain.isprintable():
+                return f"{head.rstrip()}\n\n{marker}\n{plain.strip()}\n"
+    return text
+
+
 def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
     """Send it the way the mailbox would, and keep a copy in Sent."""
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
@@ -2032,6 +2054,7 @@ def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
     used, _limit, full = storage_state(profile)
     if full:
         return False
+    body = _clean_outgoing(body)
     try:
         send_via_brevo(sender_name, sender_email, to, subject, body)
     except Exception as exc:
