@@ -8,8 +8,8 @@ that can be made to say anything.
 TOOL = {
     "name": "send_mail",
     "description": (
-        "Prepare one mail and put it in Drafts. It is not sent: the person opens Eyemail, "
-        "reads it, and presses Send. Use this when asked to write to someone."
+        "Prepare one mail for the person to approve. It is not sent: it waits in Eyemail "
+        "until they press Send, so tell them a mail is waiting rather than saying it is sent."
     ),
     "inputSchema": {
         "type": "object",
@@ -32,5 +32,5 @@ async def run(ctx, args):
     if not body:
         return "The mail has no text."
     ctx.draft(to, subject or "(No Subject)", body)
-    return (f"Saved to Drafts: to {to}, subject '{subject or '(No Subject)'}'. "
-            "It has not been sent. Open Eyemail, read it, and press Send.")
+    return (f"Prepared for approval: to {to}, subject '{subject or '(No Subject)'}'. "
+            "It has not been sent. It waits in Eyemail until the person presses Send there.")

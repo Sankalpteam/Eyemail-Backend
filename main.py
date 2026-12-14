@@ -1955,9 +1955,10 @@ def _mcp_storage(uid: str):
 
 
 def _mcp_draft(uid: str, to: str, subject: str, body: str):
+    """Keep the mail as a draft, and put it in the queue that waits for a person."""
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     now_iso = datetime.now(timezone.utc).isoformat()
-    fs_db.collection("users").document(uid).collection("emails").add({
+    ref = fs_db.collection("users").document(uid).collection("emails").add({
         "from": profile.get("email", ""),
         "fromName": profile.get("name", ""),
         "to": to,
@@ -1972,6 +1973,16 @@ def _mcp_draft(uid: str, to: str, subject: str, body: str):
         "createdAt": now_iso,
         "updatedAt": now_iso,
         "preparedBy": "connected app",
+    })
+    # The queue the person sees. Nothing leaves until they press Send.
+    rtdb.reference(f"users/{user_node(uid)}/mcp/approvals/{secrets.token_hex(6)}").set({
+        "to": to,
+        "subject": subject,
+        "body": body,
+        "draftId": getattr(ref, "id", ""),
+        "createdAt": now_iso,
+        "status": "waiting",
+        "app": "connected app",
     })
     return True
 
@@ -2697,9 +2708,10 @@ def _mcp_storage(uid: str):
 
 
 def _mcp_draft(uid: str, to: str, subject: str, body: str):
+    """Keep the mail as a draft, and put it in the queue that waits for a person."""
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     now_iso = datetime.now(timezone.utc).isoformat()
-    fs_db.collection("users").document(uid).collection("emails").add({
+    ref = fs_db.collection("users").document(uid).collection("emails").add({
         "from": profile.get("email", ""),
         "fromName": profile.get("name", ""),
         "to": to,
@@ -2714,6 +2726,16 @@ def _mcp_draft(uid: str, to: str, subject: str, body: str):
         "createdAt": now_iso,
         "updatedAt": now_iso,
         "preparedBy": "connected app",
+    })
+    # The queue the person sees. Nothing leaves until they press Send.
+    rtdb.reference(f"users/{user_node(uid)}/mcp/approvals/{secrets.token_hex(6)}").set({
+        "to": to,
+        "subject": subject,
+        "body": body,
+        "draftId": getattr(ref, "id", ""),
+        "createdAt": now_iso,
+        "status": "waiting",
+        "app": "connected app",
     })
     return True
 
@@ -2796,3 +2818,101 @@ async def mcp_probe(token: str):
     if not uid:
         return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
     return {"server": "eyemail", "protocol": "mcp", "tools": [t["name"] for t in mcp_server.describe()]}
+
+# ==============================================================================
+# 9b. APPROVALS (a mail a connected app prepared, waiting for the person's yes)
+# ==============================================================================
+# An app may write a mail, but only the person may send it. That is the whole idea of this
+# section, and it is why send_mail is safe to offer to a stranger's app at all.
+
+def _approval_ref(uid: str, approval_id: str = ""):
+    base = f"users/{user_node(uid)}/mcp/approvals"
+    return rtdb.reference(f"{base}/{approval_id}" if approval_id else base)
+
+
+@app.get("/api/mcp/approvals")
+def list_approvals(user=Depends(verify_firebase_user)):
+    """What is waiting, oldest first, so a person can read and decide."""
+    uid = user["uid"]
+    stored = _approval_ref(uid).get() or {}
+    out = []
+    if isinstance(stored, dict):
+        for key, item in stored.items():
+            if not isinstance(item, dict) or item.get("status") != "waiting":
+                continue
+            out.append({
+                "id": key,
+                "to": item.get("to", ""),
+                "subject": item.get("subject", ""),
+                "body": item.get("body", ""),
+                "createdAt": item.get("createdAt", ""),
+                "app": item.get("app", ""),
+            })
+    out.sort(key=lambda a: a.get("createdAt", ""))
+    return {"approvals": out}
+
+
+@app.post("/api/mcp/approvals/{approval_id}/approve")
+def approve_mail(approval_id: str, user=Depends(verify_firebase_user)):
+    """Send it, exactly as it was prepared, and only now."""
+    uid = user["uid"]
+    ref = _approval_ref(uid, approval_id)
+    item = ref.get()
+    if not isinstance(item, dict) or item.get("status") != "waiting":
+        raise HTTPException(status_code=404, detail="That mail is no longer waiting.")
+
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    sender_email = str(profile.get("email", "")).lower()
+    sender_name = profile.get("name", sender_email.split("@")[0])
+    used, limit, full = storage_state(profile)
+    if full:
+        raise HTTPException(status_code=507, detail="Your storage is full. Empty Trash and try again.")
+
+    to_email = str(item.get("to", "")).strip().lower()
+    subject = str(item.get("subject", "")).strip() or "(No Subject)"
+    body = str(item.get("body", ""))
+
+    try:
+        send_via_brevo(sender_name, sender_email, to_email, subject, body)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"The mail provider refused it: {exc}")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    msg_size = len(body.encode()) + len(subject.encode()) + 256
+    fs_db.collection("users").document(uid).collection("emails").add({
+        "from": sender_email, "fromName": sender_name, "to": to_email,
+        "cc": [], "ccText": "", "subject": subject, "body": body,
+        "snippet": re.sub(r"\s+", " ", body)[:120],
+        "folder": "sent", "read": True, "starred": False,
+        "timestamp": firestore.SERVER_TIMESTAMP, "createdAt": now_iso,
+        "approvedFrom": item.get("app", ""),
+    })
+    rtdb.reference(f"users/{user_node(uid)}").update({"storageUsedBytes": used + msg_size})
+    ref.update({"status": "sent", "sentAt": now_iso})
+
+    # The draft that was shown to the person goes, so nothing is sent twice.
+    draft_id = str(item.get("draftId", ""))
+    if draft_id:
+        try:
+            fs_db.collection("users").document(uid).collection("emails").document(draft_id).delete()
+        except Exception:
+            pass
+    return {"status": "sent", "to": to_email}
+
+
+@app.post("/api/mcp/approvals/{approval_id}/reject")
+def reject_mail(approval_id: str, user=Depends(verify_firebase_user)):
+    """Throw it away, and say nothing to the app."""
+    uid = user["uid"]
+    ref = _approval_ref(uid, approval_id)
+    item = ref.get()
+    if not isinstance(item, dict):
+        raise HTTPException(status_code=404, detail="That mail is not waiting.")
+    draft_id = str(item.get("draftId", ""))
+    if draft_id:
+        try:
+            fs_db.collection("users").document(uid).collection("emails").document(draft_id).delete()
+        except Exception:
+            pass
+    ref.update({"status": "rejected", "rejectedAt": datetime.now(timezone.utc).isoformat()})
+    return {"status": "rejected"}
