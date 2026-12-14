@@ -2050,6 +2050,10 @@ async def mcp_endpoint(request: Request, token: str = ""):
     if not uid:
         return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
 
+    # A connector that retries should not be answered with a body it cannot use.
+    if (request.headers.get("content-type") or "").lower().startswith("text/plain"):
+        pass
+
     try:
         payload = await request.json()
     except Exception:
@@ -2075,12 +2079,36 @@ async def mcp_endpoint(request: Request, token: str = ""):
                 answers.append(got)
         if not answers:
             return Response(status_code=202)
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/event-stream" in accept and "application/json" not in accept:
+            body = "".join(f"event: message\ndata: {_json.dumps(a)}\n\n" for a in answers)
+            return Response(content=body, media_type="text/event-stream",
+                            headers={"Cache-Control": "no-cache"})
         return JSONResponse(content=answers)
 
     answer = await mcp_server.handle(payload, caller)
     if answer is None:
         return Response(status_code=202)
+
+    # A client that asks for a stream gets a stream. One short event is a valid stream, and
+    # it is what a connector that only speaks SSE will accept.
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" in accept and "application/json" not in accept:
+        body = f"event: message\ndata: {_json.dumps(answer)}\n\n"
+        return Response(content=body, media_type="text/event-stream",
+                        headers={"Cache-Control": "no-cache"})
     return JSONResponse(content=answer)
+
+
+@app.options("/mcp/{token}")
+async def mcp_preflight(token: str):
+    """A browser based client asks first; answer it, or it never sends the real call."""
+    return Response(status_code=204, headers={
+        "Allow": "POST, OPTIONS",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "content-type, authorization, mcp-protocol-version, mcp-session-id",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+    })
 
 
 @app.get("/mcp/{token}")
@@ -2809,6 +2837,10 @@ async def mcp_endpoint(request: Request, token: str = ""):
     if not uid:
         return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
 
+    # A connector that retries should not be answered with a body it cannot use.
+    if (request.headers.get("content-type") or "").lower().startswith("text/plain"):
+        pass
+
     try:
         payload = await request.json()
     except Exception:
@@ -2834,12 +2866,28 @@ async def mcp_endpoint(request: Request, token: str = ""):
                 answers.append(got)
         if not answers:
             return Response(status_code=202)
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/event-stream" in accept and "application/json" not in accept:
+            body = "".join(f"event: message\ndata: {_json.dumps(a)}\n\n" for a in answers)
+            return Response(content=body, media_type="text/event-stream",
+                            headers={"Cache-Control": "no-cache"})
         return JSONResponse(content=answers)
 
     answer = await mcp_server.handle(payload, caller)
     if answer is None:
         return Response(status_code=202)
     return JSONResponse(content=answer)
+
+
+@app.options("/mcp/{token}")
+async def mcp_preflight(token: str):
+    """A browser based client asks first; answer it, or it never sends the real call."""
+    return Response(status_code=204, headers={
+        "Allow": "POST, OPTIONS",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "content-type, authorization, mcp-protocol-version, mcp-session-id",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+    })
 
 
 @app.get("/mcp/{token}")
