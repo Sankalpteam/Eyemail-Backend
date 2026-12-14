@@ -3183,6 +3183,21 @@ def approve_mail(approval_id: str, user=Depends(verify_firebase_user)):
     if not isinstance(item, dict) or item.get("status") != "waiting":
         raise HTTPException(status_code=404, detail="That mail is no longer waiting.")
 
+    # The draft on screen and this queue entry are the same mail. If the draft is gone, the
+    # person already sent or threw it away from the mailbox, and sending again here would
+    # post the same words twice.
+    draft_id = str(item.get("draftId", ""))
+    if draft_id:
+        try:
+            still_there = fs_db.collection("users").document(uid).collection("emails").document(draft_id).get()
+            if not still_there.exists:
+                ref.update({"status": "gone", "goneAt": datetime.now(timezone.utc).isoformat()})
+                raise HTTPException(status_code=409, detail="That mail was already sent or thrown away.")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     sender_email = str(profile.get("email", "")).lower()
     sender_name = profile.get("name", sender_email.split("@")[0])
@@ -3213,7 +3228,6 @@ def approve_mail(approval_id: str, user=Depends(verify_firebase_user)):
     ref.update({"status": "sent", "sentAt": now_iso})
 
     # The draft that was shown to the person goes, so nothing is sent twice.
-    draft_id = str(item.get("draftId", ""))
     if draft_id:
         try:
             fs_db.collection("users").document(uid).collection("emails").document(draft_id).delete()
