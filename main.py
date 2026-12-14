@@ -2002,6 +2002,14 @@ _MCP_READS = {
 }
 
 
+def _mcp_remember(uid: str, info: dict):
+    """Keep the last call, so "it still fails" can be answered with facts."""
+    try:
+        rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").set(info)
+    except Exception:
+        pass
+
+
 def _mcp_uid_for(token: str):
     if not token or not token.startswith("eym_"):
         return None
@@ -2048,13 +2056,24 @@ async def mcp_endpoint(request: Request, token: str = ""):
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
     uid = _mcp_uid_for(token)
     if not uid:
-        # The platform repeats "denied access" and hides this, so the body carries the one
-        # sentence that fixes it.
+        # A refusal is recorded against nothing, because there is no account to record it
+        # against. That is itself the answer: the address is not one of ours any more.
         return JSONResponse(
             status_code=401,
             content={"error": ("This connector address is not valid any more. Open Eyemail, "
                                "Settings, Connections, and copy the address shown there.")},
         )
+
+    try:
+        _mcp_remember(uid, {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "accept": (request.headers.get("accept") or "")[:80],
+            "contentType": (request.headers.get("content-type") or "")[:60],
+            "protocolHeader": (request.headers.get("mcp-protocol-version") or "")[:20],
+            "userAgent": (request.headers.get("user-agent") or "")[:60],
+        })
+    except Exception:
+        pass
 
     try:
         payload = await request.json()
@@ -2089,6 +2108,18 @@ async def mcp_endpoint(request: Request, token: str = ""):
         return JSONResponse(content=answers)
 
     answer = await mcp_server.handle(payload, caller)
+    try:
+        last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
+        last.update({
+            "method": str((first or {}).get("method") or ""),
+            "client": str(((first or {}).get("params") or {}).get("clientInfo", {}).get("name") or "")
+            if isinstance(first, dict) else "",
+            "answered": "none" if answer is None else "ok",
+            "error": "" if answer is None or "error" not in (answer or {}) else str(answer["error"])[:120],
+        })
+        rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").set(last)
+    except Exception:
+        pass
     if answer is None:
         return Response(status_code=202)
 
@@ -2100,6 +2131,19 @@ async def mcp_endpoint(request: Request, token: str = ""):
         return Response(content=body, media_type="text/event-stream",
                         headers={"Cache-Control": "no-cache"})
     return JSONResponse(content=answer)
+
+
+@app.get("/mcp/{token}/debug")
+async def mcp_debug(token: str):
+    """The last call on this address, so a failing connector can be diagnosed in words."""
+    uid = _mcp_uid_for(token)
+    if not uid:
+        return JSONResponse(status_code=401, content={
+            "addressLive": False,
+            "hint": "This address is not one of ours any more. Copy the one in Settings, Connections.",
+        })
+    last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
+    return {"addressLive": True, "lastCall": last}
 
 
 @app.get("/api/mcp/health")
@@ -2821,6 +2865,14 @@ _MCP_READS = {
 }
 
 
+def _mcp_remember(uid: str, info: dict):
+    """Keep the last call, so "it still fails" can be answered with facts."""
+    try:
+        rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").set(info)
+    except Exception:
+        pass
+
+
 def _mcp_uid_for(token: str):
     if not token or not token.startswith("eym_"):
         return None
@@ -2894,9 +2946,34 @@ async def mcp_endpoint(request: Request, token: str = ""):
         return JSONResponse(content=answers)
 
     answer = await mcp_server.handle(payload, caller)
+    try:
+        last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
+        last.update({
+            "method": str((first or {}).get("method") or ""),
+            "client": str(((first or {}).get("params") or {}).get("clientInfo", {}).get("name") or "")
+            if isinstance(first, dict) else "",
+            "answered": "none" if answer is None else "ok",
+            "error": "" if answer is None or "error" not in (answer or {}) else str(answer["error"])[:120],
+        })
+        rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").set(last)
+    except Exception:
+        pass
     if answer is None:
         return Response(status_code=202)
     return JSONResponse(content=answer)
+
+
+@app.get("/mcp/{token}/debug")
+async def mcp_debug(token: str):
+    """The last call on this address, so a failing connector can be diagnosed in words."""
+    uid = _mcp_uid_for(token)
+    if not uid:
+        return JSONResponse(status_code=401, content={
+            "addressLive": False,
+            "hint": "This address is not one of ours any more. Copy the one in Settings, Connections.",
+        })
+    last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
+    return {"addressLive": True, "lastCall": last}
 
 
 @app.get("/api/mcp/health")
