@@ -172,6 +172,47 @@ def validate_username_format(raw_username: str) -> str:
     return username
 
 
+def sweep_pending(max_nodes: int = 20, older_than_seconds: int = 86400) -> int:
+    """Delete abandoned signups.
+
+    Nothing ever revisited a pending node once the person stopped, so every signup that was
+    started and left held a node with an OTP in it for the life of the service. A slice is
+    swept whenever someone starts a new one, which is the only moment the cost is worth it.
+    """
+    removed = 0
+    try:
+        root = rtdb.reference("pending")
+        data = root.get() or {}
+        if not isinstance(data, dict):
+            return 0
+        cutoff = time.time() - older_than_seconds
+        for key, value in list(data.items()):
+            if removed >= max_nodes:
+                break
+            if not isinstance(value, dict):
+                continue
+            otp = value.get("otp") or {}
+            verified = value.get("verified") or {}
+            stamp = 0
+            for part in (otp, verified):
+                if isinstance(part, dict):
+                    stamp = max(stamp, int(part.get("sentAt", 0) or 0),
+                                int(part.get("verifiedAt", 0) or 0))
+            # A node with no time at all is old by definition; a node we cannot date is
+            # left alone rather than guessed at.
+            if not stamp:
+                continue
+            if stamp < cutoff:
+                try:
+                    rtdb.reference(f"pending/{key}").delete()
+                    removed += 1
+                except Exception:
+                    pass
+    except Exception as exc:
+        print(f"[signup] could not sweep pending nodes: {exc}", flush=True)
+    return removed
+
+
 def rtdb_safe_key(text: str) -> str:
     return text.strip().lower().replace(".", ",")
 
@@ -635,6 +676,8 @@ def public_signup(payload: PublicSignupRequest):
 
     now = int(time.time())
     otp_code = f"{secrets.randbelow(900000) + 100000}"
+    sweep_pending()
+
     otp_ref = rtdb.reference(pending_path(eyemail_address, "otp"))
     otp_ref.set({
         "otp": otp_code,
@@ -673,6 +716,7 @@ def send_signup_otp(payload: SignupOtpRequest, user=Depends(verify_firebase_user
         raise HTTPException(status_code=409, detail="This account is already registered. Please sign in.")
 
     recovery_email = payload.recovery_email.strip().lower()
+    sweep_pending()
     otp_ref = rtdb.reference(pending_path(uid, "otp"))
     previous = otp_ref.get() or {}
     now = int(time.time())
