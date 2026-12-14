@@ -1992,7 +1992,23 @@ def _mcp_uid_for(token: str):
     entry = rtdb.reference(f"mcp_tokens/{token_key(token)}").get()
     if not isinstance(entry, dict):
         return None
-    return str(entry.get("uid") or "") or None
+    uid = str(entry.get("uid") or "") or None
+    app_id = str(entry.get("appId") or "")
+    if uid and app_id:
+        # The app record is the permission. Without it the token is worthless.
+        if not rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}").get():
+            return None
+        # A record of use is what makes "who is reading my mail" answerable.
+        try:
+            app_ref = rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}")
+            current = app_ref.get() or {}
+            app_ref.update({
+                "lastUsedAt": datetime.now(timezone.utc).isoformat(),
+                "uses": int(current.get("uses", 0) or 0) + 1,
+            })
+        except Exception:
+            pass
+    return uid
 
 
 @app.post("/mcp")
@@ -2028,52 +2044,714 @@ async def mcp_probe(token: str):
     return {"server": "eyemail", "protocol": "mcp", "tools": [t["name"] for t in mcp_server.describe()]}
 
 
-@app.get("/api/mcp/info")
-def mcp_info(user=Depends(verify_firebase_user)):
-    """What the Connections section shows: the address, and what it offers."""
+@app.get("/api/mcp/apps")
+def mcp_apps(user=Depends(verify_firebase_user)):
+    """Every app this person has connected. Never the token itself, only what it may do."""
     uid = user["uid"]
-    existing = rtdb.reference(f"users/{user_node(uid)}/mcp/token").get() or {}
-    address = ""
-    if existing.get("value"):
-        address = f"https://eyemail-backend.onrender.com/mcp/{existing['value']}"
-    return {
-        "address": address,
-        "createdAt": existing.get("createdAt", ""),
-        "tools": mcp_server.describe(),
-    }
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/apps").get() or {}
+    out = []
+    if isinstance(stored, dict):
+        for app_id, app in stored.items():
+            if not isinstance(app, dict):
+                continue
+            out.append({
+                "id": app_id,
+                "name": app.get("name", "Connected app"),
+                "createdAt": app.get("createdAt", ""),
+                "lastUsedAt": app.get("lastUsedAt", ""),
+                "uses": int(app.get("uses", 0) or 0),
+                "tools": app.get("tools", []),
+            })
+    out.sort(key=lambda a: a.get("createdAt", ""), reverse=True)
+    return {"apps": out, "availableTools": [t["name"] for t in mcp_server.describe()]}
 
 
-@app.post("/api/mcp/token")
-def mcp_new_token(user=Depends(verify_firebase_user)):
-    """Make a fresh token, and retire the old one. Shown once, then only usable."""
+class ConnectAppRequest(BaseModel):
+    name: str = ""
+
+
+@app.post("/api/mcp/apps")
+def mcp_connect_app(payload: ConnectAppRequest, user=Depends(verify_firebase_user)):
+    """Make an address for one app.
+
+    The token is shown once and never again: what is stored is a hash, so a database read
+    cannot hand out a working address. If it is lost, the person makes a new one, which is
+    the safer trade than keeping a live secret on the server.
+    """
     uid = user["uid"]
-    old = rtdb.reference(f"users/{user_node(uid)}/mcp/token").get() or {}
-    if old.get("value"):
-        try:
-            rtdb.reference(f"mcp_tokens/{token_key(old['value'])}").delete()
-        except Exception:
-            pass
-
+    name = (payload.name or "").strip()[:40] or "Connected app"
     token = new_token()
     now_iso = datetime.now(timezone.utc).isoformat()
-    rtdb.reference(f"mcp_tokens/{token_key(token)}").set({"uid": uid, "createdAt": now_iso})
-    rtdb.reference(f"users/{user_node(uid)}/mcp/token").set({"value": token, "createdAt": now_iso})
-    return {
-        "address": f"https://eyemail-backend.onrender.com/mcp/{token}",
+    app_id = secrets.token_hex(8)
+
+    rtdb.reference(f"mcp_tokens/{token_key(token)}").set({"uid": uid, "appId": app_id})
+    rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}").set({
+        "name": name,
+        "tokenKey": token_key(token),
         "createdAt": now_iso,
-        "tools": mcp_server.describe(),
+        "lastUsedAt": "",
+        "uses": 0,
+        "tools": [t["name"] for t in mcp_server.describe()],
+    })
+    return {
+        "id": app_id,
+        "name": name,
+        "address": f"https://eyemail-backend.onrender.com/mcp/{token}",
+        "shownOnce": True,
+        "tools": [t["name"] for t in mcp_server.describe()],
     }
+
+
+@app.post("/api/mcp/apps/{app_id}/revoke")
+def mcp_revoke_app(app_id: str, user=Depends(verify_firebase_user)):
+    """Cut one app off: its record goes, and so does the token that pointed at it."""
+    uid = user["uid"]
+    app_ref = rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}")
+    record = app_ref.get()
+    if not record:
+        raise HTTPException(status_code=404, detail="That app is not connected.")
+    key = str(record.get("tokenKey") or "")
+    if key:
+        try:
+            rtdb.reference(f"mcp_tokens/{key}").delete()
+        except Exception:
+            pass
+    app_ref.delete()
+    return {"status": "revoked", "id": app_id}
 
 
 @app.post("/api/mcp/revoke")
-def mcp_revoke(user=Depends(verify_firebase_user)):
+def mcp_revoke_all(user=Depends(verify_firebase_user)):
     """Cut every connected app off at once."""
     uid = user["uid"]
-    old = rtdb.reference(f"users/{user_node(uid)}/mcp/token").get() or {}
-    if old.get("value"):
-        try:
-            rtdb.reference(f"mcp_tokens/{token_key(old['value'])}").delete()
-        except Exception:
-            pass
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/apps").get() or {}
+    if isinstance(stored, dict):
+        for _app_id, app in stored.items():
+            key = str((app or {}).get("tokenKey") or "") if isinstance(app, dict) else ""
+            if key:
+                try:
+                    rtdb.reference(f"mcp_tokens/{key}").delete()
+                except Exception:
+                    pass
     rtdb.reference(f"users/{user_node(uid)}/mcp").delete()
     return {"status": "revoked"}
+
+
+# ==============================================================================
+# 6. CLOUDFLARE INBOUND EMAIL WEBHOOK (External Gmail/Yahoo -> Firestore Inbox)
+# ==============================================================================
+@app.post("/webhook/inbound")
+async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header(None)):
+    """Receives incoming emails forwarded by Cloudflare Email Worker."""
+    # A body that is not JSON, or JSON that is not an object, used to crash here and come
+    # back as a 500. The mail service retries a 500, so one bad payload became a loop.
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Inbound mail must be JSON.")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Inbound mail must be a JSON object.")
+
+    incoming_secret = str(x_webhook_secret or data.get("secret") or "").strip()
+
+    if not WEBHOOK_SECRET or not incoming_secret or not secrets.compare_digest(incoming_secret, WEBHOOK_SECRET):
+        raise HTTPException(status_code=403, detail="Unauthorized inbound webhook request")
+
+    from_raw = data.get("from") or data.get("sender") or ""
+    to_raw = data.get("to") or data.get("recipient") or ""
+    raw_email = data.get("raw", "")
+
+    _, sender_email = parseaddr(from_raw)
+    sender_email = (sender_email or from_raw).strip().lower()
+    sender_name = sender_email.split("@")[0] if "@" in sender_email else sender_email
+
+    _, to_email = parseaddr(to_raw)
+    to_email = (to_email or to_raw).strip().lower()
+
+    subject = (data.get("subject") or "(No Subject)").strip()
+    body = (data.get("text") or data.get("body") or "").strip()
+
+    incoming_cc = []
+    if raw_email:
+        try:
+            msg = Parser(policy=policy.default).parsestr(raw_email)
+            hdr_name, hdr_addr = parseaddr(msg.get("From", ""))
+            if hdr_name:
+                sender_name = hdr_name.strip()
+            if hdr_addr and not sender_email:
+                sender_email = hdr_addr.strip().lower()
+            if msg.get("Subject"):
+                subject = msg.get("Subject").strip() or subject
+            if msg.get("Cc"):
+                incoming_cc = [
+                    addr.strip().lower()
+                    for _, addr in getaddresses([msg.get("Cc", "")])
+                    if addr and "@" in addr
+                ]
+            else:
+                incoming_cc = []
+
+            extracted_text = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    if part.get_content_type() == "text/plain" and not part.get_filename():
+                        extracted_text = part.get_content().strip()
+                        if extracted_text:
+                            break
+            elif msg.get_content_type() == "text/plain":
+                extracted_text = msg.get_content().strip()
+
+            if extracted_text:
+                body = extracted_text
+        except Exception:
+            pass
+
+    if not body:
+        body = "(Empty message)"
+
+    # Firestore refuses a document over 1 MB, and a refused document is a lost mail.
+    # A long mail is cut and labelled, which is honest and keeps the rest.
+    limit_bytes = 900_000
+    truncated = False
+    if len(body.encode("utf-8")) > limit_bytes:
+        body = body.encode("utf-8")[:limit_bytes].decode("utf-8", "ignore")
+        body += "\n\n[This mail was longer than the mailbox accepts. The rest was not stored.]"
+        truncated = True
+
+    if not to_email or not to_email.endswith(f"@{DOMAIN_NAME}"):
+        raise HTTPException(status_code=400, detail="Invalid recipient domain")
+
+    target_username = rtdb_safe_key(to_email.split("@")[0])
+    target_uid = resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+
+    if not target_uid:
+        raise HTTPException(status_code=404, detail=f"Mailbox {to_email} does not exist")
+
+    # Cloudflare retries a delivery when the webhook is slow or the connection drops, and
+    # the retry arrived as a second copy of the same mail. One mail, stored once.
+    seen_ref = rtdb.reference(f"users/{user_node(target_uid)}/seen")
+    message_id = str(data.get("messageId") or "").strip()
+    if message_id:
+        # The mail says what it is. Two different mails never share this, and a retry
+        # always does, so the answer here is a fact and not a guess.
+        digest = hashlib.sha256(f"id|{message_id}".encode("utf-8")).hexdigest()[:32]
+        window = 6 * 3600
+    else:
+        # No id: fall back to what the mail contains, and keep the window short, because
+        # two identical mails a minute apart are two real mails.
+        digest = hashlib.sha256(
+            f"{sender_email}|{to_email}|{subject}|{len(body)}|{body[:200]}".encode("utf-8")
+        ).hexdigest()[:32]
+        window = 300
+    seen = seen_ref.get() or {}
+    if isinstance(seen, dict):
+        stamp = seen.get(digest)
+        if stamp and (time.time() - float(stamp)) < window:
+            return {"status": "duplicate", "to": to_email}
+
+    # Empty the old Trash before asking whether there is room. Otherwise a person who has
+    # not opened the app in weeks keeps mail that the terms say is gone after 30 days, and
+    # their mailbox answers "full" to a sender for no reason.
+    try:
+        purge_old_trash(target_uid)
+    except Exception as exc:
+        print(f"[trash] purge before delivery failed for {target_uid}: {exc}", flush=True)
+
+    target_user_ref = rtdb.reference(f"users/{user_node(target_uid)}")
+    target_profile = target_user_ref.get() or {}
+    _used, _limit, target_full = storage_state(target_profile)
+    if target_full:
+        # The sender is told the mailbox is full instead of losing the mail quietly.
+        raise HTTPException(status_code=507, detail=f"Mailbox {to_email} is full.")
+    target_used = int(target_profile.get("storageUsedBytes", 0) or 0)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    snippet = re.sub(r"\s+", " ", body)[:120]
+    msg_size = len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256
+
+    score, reasons = spam_score(subject, body)
+    target_folder = "spam" if score >= SPAM_THRESHOLD else "inbox"
+
+    fs_db.collection("users").document(target_uid).collection("emails").add({
+        "from": sender_email,
+        "fromName": sender_name or sender_email,
+        "to": to_email,
+        "subject": subject,
+        "body": body,
+        "cc": incoming_cc,
+        "ccText": ", ".join(incoming_cc),
+        "snippet": snippet,
+        "folder": target_folder,
+        "read": False,
+        "starred": False,
+        "timestamp": firestore.SERVER_TIMESTAMP,
+        "createdAt": now_iso,
+        **({"spamScore": score, "spamReasons": reasons} if target_folder == "spam" else {}),
+        **({"truncated": True} if truncated else {}),
+    })
+    target_user_ref.update({"storageUsedBytes": target_used + msg_size})
+
+    # Remember this mail for fifteen minutes, so a retry from the mail service is not
+    # stored a second time. Old entries are dropped on the way.
+    try:
+        keep = {k: v for k, v in (seen if isinstance(seen, dict) else {}).items()
+                if time.time() - float(v) < 7 * 3600}
+        keep[digest] = time.time()
+        seen_ref.set(keep)
+    except Exception:
+        pass
+
+    # A notification, but only for real mail, never for something filed as junk.
+    if target_folder == "inbox":
+        # Each channel is tried on its own: a browser push that fails must never
+        # stop the phone from being told, and vice versa.
+        fcm_sent, fcm_error = 0, ""
+        try:
+            fcm_sent = send_fcm(target_uid, sender_name or sender_email, subject or "(no subject)")
+        except Exception as exc:
+            fcm_error = str(exc)[:200]
+        try:
+            send_web_push(target_uid, sender_name or sender_email, subject or "(no subject)")
+        except Exception:
+            pass
+        # Remember what happened for this mail, so "why no notification" has an answer.
+        try:
+            rtdb.reference(push_path(target_uid, "last")).set({
+                "at": now_iso,
+                "subject": subject or "(no subject)",
+                "fcmSent": fcm_sent,
+                "fcmError": fcm_error,
+            })
+        except Exception:
+            pass
+
+    return {"status": "received", "to": to_email}
+
+
+# ==============================================================================
+# 6b. WEB PUSH (a notification when mail arrives, app closed)
+# ==============================================================================
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
+VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "").strip()
+VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:hello@eyemail.in").strip()
+
+
+class PushSubscriptionRequest(BaseModel):
+    endpoint: str
+    p256dh: str
+    auth: str
+
+
+def push_enabled() -> bool:
+    return bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)
+
+
+def _push_key(uid: str) -> str:
+    return hashlib.sha256(uid.encode("utf-8")).hexdigest()[:32]
+
+
+def send_web_push(uid: str, title: str, body: str, url: str = "/app.html") -> int:
+    """One notification to every browser this account subscribed. Returns how many went."""
+    if not push_enabled():
+        return 0
+    try:
+        from pywebpush import webpush, WebPushException
+    except Exception:
+        return 0
+
+    node = user_node(uid)
+    stored = rtdb.reference(push_path(uid, "web")).get() or {}
+    if not isinstance(stored, dict) or not stored:
+        return 0
+
+    icon = "https://eyemail.indoworkspace.in/branding/app-icons/eyemail-192.png"
+    payload = _json.dumps({
+        "title": title,
+        "body": body,
+        "url": url,
+        "icon": icon,
+        "badge": "https://eyemail.indoworkspace.in/branding/app-icons/eyemail-96.png",
+    })
+    sent = 0
+    for key, sub in list(stored.items()):
+        if not isinstance(sub, dict):
+            continue
+        info = {
+            "endpoint": sub.get("endpoint", ""),
+            "keys": {"p256dh": sub.get("p256dh", ""), "auth": sub.get("auth", "")},
+        }
+        if not info["endpoint"] or not info["keys"]["p256dh"]:
+            continue
+        try:
+            webpush(
+                subscription_info=info,
+                data=payload,
+                vapid_private_key=VAPID_PRIVATE_KEY,
+                vapid_claims={"sub": VAPID_SUBJECT},
+            )
+            sent += 1
+        except WebPushException as exc:
+            # 404 or 410 means the browser threw the subscription away; stop keeping it.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status in (404, 410):
+                try:
+                    rtdb.reference(push_path(uid, f"web/{key}")).delete()
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    return sent
+
+
+class FcmTokenRequest(BaseModel):
+    token: str
+
+
+def send_fcm(uid: str, title: str, body: str) -> int:
+    """One notification to every phone this account registered. Returns how many went."""
+    if messaging is None:
+        return 0
+    tokens = rtdb.reference(push_path(uid, "fcm")).get() or {}
+    if not isinstance(tokens, dict) or not tokens:
+        return 0
+    sent = 0
+    for key, token in list(tokens.items()):
+        if not isinstance(token, str) or not token:
+            continue
+        try:
+            messaging.send(
+                messaging.Message(
+                    token=token,
+                    # Both, on purpose. The notification block is what the system draws
+                    # when the app is closed, and it names our channel so it cannot be
+                    # hidden in a channel nobody chose. The data copy is what the app
+                    # draws when it is open. The app never draws twice.
+                    notification=messaging.Notification(title=title, body=body),
+                    data={"title": title, "body": body},
+                    android=messaging.AndroidConfig(
+                        priority="high",
+                        ttl=86400,
+                        collapse_key="eyemail_mail",
+                        notification=messaging.AndroidNotification(
+                            channel_id="eyemail_mail",
+                            icon="ic_stat_mail",
+                            tag="eyemail_mail",
+                        ),
+                    ),
+                )
+            )
+            sent += 1
+        except Exception as exc:
+            text = str(exc)
+            # A token the phone threw away should not be kept forever.
+            if "not registered" in text.lower() or "invalid" in text.lower():
+                try:
+                    rtdb.reference(push_path(uid, f"fcm/{key}")).delete()
+                except Exception:
+                    pass
+    return sent
+
+
+@app.post("/api/push/fcm-subscribe")
+def fcm_subscribe(payload: FcmTokenRequest, user=Depends(verify_firebase_user)):
+    token = payload.token.strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="No token was sent.")
+    key = hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
+    rtdb.reference(push_path(user["uid"], f"fcm/{key}")).set(token)
+    return {"status": "subscribed"}
+
+
+@app.get("/api/push/last-status")
+def push_last_status(user=Depends(verify_firebase_user)):
+    """What happened the last time real mail arrived, for this account."""
+    record = rtdb.reference(push_path(user["uid"], "last")).get() or {}
+    phones = rtdb.reference(push_path(user["uid"], "fcm")).get() or {}
+    if not isinstance(record, dict):
+        record = {}
+    return {
+        "at": record.get("at", ""),
+        "subject": record.get("subject", ""),
+        "fcmSent": record.get("fcmSent", 0),
+        "fcmError": record.get("fcmError", ""),
+        "phones": len(phones) if isinstance(phones, dict) else 0,
+    }
+
+
+@app.post("/api/push/fcm-test")
+def fcm_test(user=Depends(verify_firebase_user)):
+    """Send one notification to the caller's own phones, and say exactly what happened."""
+    if messaging is None:
+        return {"tokens": 0, "sent": 0, "error": "This server has no messaging library."}
+    tokens = rtdb.reference(push_path(user["uid"], "fcm")).get() or {}
+    if not isinstance(tokens, dict) or not tokens:
+        return {"tokens": 0, "sent": 0, "error": "No phone registered for this account."}
+
+    sent = 0
+    error = ""
+    for key, token in list(tokens.items()):
+        if not isinstance(token, str) or not token:
+            continue
+        try:
+            messaging.send(
+                messaging.Message(
+                    token=token,
+                    notification=messaging.Notification(
+                        title="Eyemail test",
+                        body="If you can read this, push works on this phone.",
+                    ),
+                    data={
+                        "title": "Eyemail test",
+                        "body": "If you can read this, push works on this phone.",
+                    },
+                    android=messaging.AndroidConfig(
+                        priority="high",
+                        ttl=86400,
+                        collapse_key="eyemail_mail",
+                        notification=messaging.AndroidNotification(
+                            channel_id="eyemail_mail",
+                            icon="ic_stat_mail",
+                            tag="eyemail_mail",
+                        ),
+                    ),
+                )
+            )
+            sent += 1
+        except Exception as exc:
+            error = str(exc)[:300]
+    return {"tokens": len(tokens), "sent": sent, "error": error}
+
+
+@app.post("/api/push/fcm-unsubscribe")
+def fcm_unsubscribe(payload: FcmTokenRequest, user=Depends(verify_firebase_user)):
+    key = hashlib.sha256(payload.token.strip().encode("utf-8")).hexdigest()[:24]
+    rtdb.reference(push_path(user["uid"], f"fcm/{key}")).delete()
+    return {"status": "unsubscribed"}
+
+
+@app.get("/api/push/public-key")
+def push_public_key():
+    """The browser needs this to subscribe. It is public by design."""
+    if not push_enabled():
+        raise HTTPException(status_code=503, detail="Push is not configured on the server yet.")
+    return {"key": VAPID_PUBLIC_KEY}
+
+
+@app.post("/api/push/subscribe")
+def push_subscribe(payload: PushSubscriptionRequest, user=Depends(verify_firebase_user)):
+    if not push_enabled():
+        raise HTTPException(status_code=503, detail="Push is not configured on the server yet.")
+    if not payload.endpoint.startswith("https://"):
+        raise HTTPException(status_code=400, detail="That subscription does not look right.")
+    key = hashlib.sha256(payload.endpoint.encode("utf-8")).hexdigest()[:24]
+    rtdb.reference(push_path(user["uid"], f"web/{key}")).set(
+        {"endpoint": payload.endpoint, "p256dh": payload.p256dh, "auth": payload.auth}
+    )
+    return {"status": "subscribed"}
+
+
+@app.post("/api/push/unsubscribe")
+def push_unsubscribe(payload: PushSubscriptionRequest, user=Depends(verify_firebase_user)):
+    key = hashlib.sha256(payload.endpoint.encode("utf-8")).hexdigest()[:24]
+    rtdb.reference(push_path(user["uid"], f"web/{key}")).delete()
+    return {"status": "unsubscribed"}
+
+
+# ==============================================================================
+# 7. INTERNAL OTP BRIDGE (For other Indoworkspace Apps to send OTPs via Eyemail)
+# ==============================================================================
+@app.post("/api/internal/send-mail")
+def internal_send_mail(payload: InternalSendMailRequest, _=Depends(verify_internal_secret)):
+    """Allows other Indoworkspace apps to send OTPs/alerts without sharing user accounts."""
+    to_email = payload.to.strip().lower()
+    subject = payload.subject.strip()
+    body = payload.body.strip()
+    sender_name = payload.sender_name.strip() or "Indoworkspace Security"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    snippet = re.sub(r"\s+", " ", body)[:120]
+
+    # A runaway caller on your side must not be able to flood a mailbox.
+    take_slot("system/limits/internal", max_count=120, window_seconds=60)
+
+    if to_email.endswith(f"@{DOMAIN_NAME}"):
+        username = rtdb_safe_key(to_email.split("@")[0])
+        target_uid = resolve_uid(rtdb.reference(f"usernames/{username}").get())
+        if not target_uid:
+            raise HTTPException(status_code=404, detail="Eyemail recipient does not exist")
+
+        target_profile = rtdb.reference(f"users/{user_node(target_uid)}").get() or {}
+        _used, _limit, target_full = storage_state(target_profile)
+        if target_full:
+            raise HTTPException(status_code=507, detail="Recipient mailbox is full.")
+        stored = fs_db.collection("users").document(target_uid).collection("emails").add({
+            "from": f"noreply@{DOMAIN_NAME}",
+            "fromName": sender_name,
+            "to": to_email,
+            "subject": subject,
+            "body": body,
+            "snippet": snippet,
+            "folder": "inbox",
+            "read": False,
+            "starred": False,
+            "timestamp": firestore.SERVER_TIMESTAMP,
+            "createdAt": now_iso,
+        })
+        return {"status": "sent", "delivery": "internal_free"}
+
+    send_via_brevo(sender_name, f"noreply@{DOMAIN_NAME}", to_email, subject, body)
+    return {"status": "sent", "delivery": "brevo_free"}
+
+# ==============================================================================
+# 9. MCP SERVER (an assistant reads and prepares mail, with the person's token)
+# ==============================================================================
+# The tools live in mcp/tools/, one file each, and the protocol in mcp/server.py. This
+# section is the only glue: a token, the reads, and the two addresses.
+
+from mcp import deps as mcp_deps
+from mcp import server as mcp_server
+from mcp.auth import Caller, new_token, token_key
+
+
+def _mcp_mails(uid: str, folder: str, limit: int):
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    out = []
+    for doc in coll.where("folder", "==", folder).stream():
+        data = doc.to_dict() or {}
+        data["id"] = doc.id
+        out.append(data)
+    out.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
+    return out[:limit]
+
+
+def _mcp_search(uid: str, query: str, limit: int):
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    hits = []
+    for doc in coll.stream():
+        data = doc.to_dict() or {}
+        blob = " ".join(str(data.get(k, "")) for k in ("subject", "body", "from", "fromName", "to")).lower()
+        if query in blob:
+            data["id"] = doc.id
+            hits.append(data)
+    hits.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
+    return hits[:limit]
+
+
+def _mcp_mail(uid: str, mail_id: str):
+    doc = fs_db.collection("users").document(uid).collection("emails").document(mail_id).get()
+    if not doc.exists:
+        return None
+    data = doc.to_dict() or {}
+    data["id"] = doc.id
+    return data
+
+
+def _mcp_folder_counts(uid: str):
+    counts = {}
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    for folder in ("inbox", "sent", "drafts", "spam", "trash"):
+        try:
+            total = coll.where("folder", "==", folder).count().get()
+            counts[folder] = int(total[0][0].value)
+        except Exception:
+            counts[folder] = sum(1 for _ in coll.where("folder", "==", folder).stream())
+    return counts
+
+
+def _mcp_storage(uid: str):
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    return storage_state(profile)
+
+
+def _mcp_draft(uid: str, to: str, subject: str, body: str):
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    fs_db.collection("users").document(uid).collection("emails").add({
+        "from": profile.get("email", ""),
+        "fromName": profile.get("name", ""),
+        "to": to,
+        "cc": [], "ccText": "",
+        "subject": subject,
+        "body": body,
+        "snippet": re.sub(r"\s+", " ", body)[:120],
+        "folder": "drafts",
+        "read": True,
+        "starred": False,
+        "timestamp": firestore.SERVER_TIMESTAMP,
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
+        "preparedBy": "connected app",
+    })
+    return True
+
+
+mcp_deps.fs_db = fs_db
+mcp_deps.rtdb = rtdb
+mcp_deps.user_node = user_node
+mcp_deps.storage_state = storage_state
+
+_MCP_READS = {
+    "mails": _mcp_mails,
+    "search": _mcp_search,
+    "mail": _mcp_mail,
+    "folder_counts": _mcp_folder_counts,
+    "storage": _mcp_storage,
+    "draft": _mcp_draft,
+}
+
+
+def _mcp_uid_for(token: str):
+    if not token or not token.startswith("eym_"):
+        return None
+    entry = rtdb.reference(f"mcp_tokens/{token_key(token)}").get()
+    if not isinstance(entry, dict):
+        return None
+    uid = str(entry.get("uid") or "") or None
+    app_id = str(entry.get("appId") or "")
+    if uid and app_id:
+        # The app record is the permission. Without it the token is worthless.
+        if not rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}").get():
+            return None
+        # A record of use is what makes "who is reading my mail" answerable.
+        try:
+            app_ref = rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}")
+            current = app_ref.get() or {}
+            app_ref.update({
+                "lastUsedAt": datetime.now(timezone.utc).isoformat(),
+                "uses": int(current.get("uses", 0) or 0) + 1,
+            })
+        except Exception:
+            pass
+    return uid
+
+
+@app.post("/mcp")
+@app.post("/mcp/{token}")
+async def mcp_endpoint(request: Request, token: str = ""):
+    """The connector address. One address per person, in the path."""
+    if not token:
+        header = request.headers.get("authorization") or ""
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    uid = _mcp_uid_for(token)
+    if not uid:
+        return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "JSON-RPC body expected."})
+
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    caller = Caller(uid, profile.get("email", ""), _MCP_READS)
+    answer = await mcp_server.handle(payload, caller)
+    if answer is None:
+        return Response(status_code=202)
+    return JSONResponse(content=answer)
+
+
+@app.get("/mcp/{token}")
+async def mcp_probe(token: str):
+    """Some clients look before they post. Say hello instead of 405."""
+    uid = _mcp_uid_for(token)
+    if not uid:
+        return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
+    return {"server": "eyemail", "protocol": "mcp", "tools": [t["name"] for t in mcp_server.describe()]}
