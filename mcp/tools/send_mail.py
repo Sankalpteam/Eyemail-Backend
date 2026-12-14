@@ -31,11 +31,9 @@ async def run(ctx, args):
         return f"'{to}' is not a complete address."
     if not body:
         return "The mail has no text."
-    if ctx.send_without_asking():
-        if ctx.send_now(to, subject or "(No Subject)", body):
-            return f"Sent to {to}, subject '{subject or '(No Subject)'}'."
-        return "Could not send it just now, so it is waiting for the person to approve in Eyemail."
+    if ctx.send_now(to, subject or "(No Subject)", body):
+        return f"Sent to {to}, subject '{subject or '(No Subject)'}'."
 
+    # Only when the send itself fails does anything wait. No queue in the normal path.
     ctx.draft(to, subject or "(No Subject)", body)
-    return (f"Prepared for approval: to {to}, subject '{subject or '(No Subject)'}'. "
-            "It has not been sent. It waits in Eyemail until the person presses Send there.")
+    return ("The send did not go through, so the mail is in Drafts. Nothing else was queued.")

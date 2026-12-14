@@ -30,6 +30,7 @@ async def run(ctx, args):
     if not subject.lower().startswith("re:"):
         subject = f"Re: {subject}"
     quoted = f"\n\n---------- Original ----------\n{original.get('body') or ''}"
+    if ctx.send_now(to, subject, body + quoted):
+        return f"Sent the reply to {to}, subject '{subject}'."
     ctx.draft(to, subject, body + quoted)
-    return (f"Prepared a reply to {to}, subject '{subject}'. It is not sent: "
-            "the person approves it in Eyemail.")
+    return ("The reply did not go through, so it is in Drafts. Nothing else was queued.")
