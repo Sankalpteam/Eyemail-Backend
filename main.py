@@ -2023,8 +2023,8 @@ def _mcp_note_app(uid: str, client_name: str):
     key = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or ""
     node = f"users/{user_node(uid)}/mcp"
     try:
-        if rtdb.reference(f"{node}/blocked/{key}").get():
-            return None
+        # A name is never a reason to refuse a connection.
+        pass
         app_ref = rtdb.reference(f"{node}/apps/{key}")
         current = app_ref.get() or {}
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -2098,6 +2098,21 @@ async def mcp_endpoint(request: Request, token: str = ""):
         return Response(content=body, media_type="text/event-stream",
                         headers={"Cache-Control": "no-cache"})
     return JSONResponse(content=answer)
+
+
+@app.get("/api/mcp/health")
+def mcp_health(user=Depends(verify_firebase_user)):
+    """Is the address live, and what does it offer. For when a platform says "denied"."""
+    uid = user["uid"]
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/link").get() or {}
+    token = str(stored.get("value") or "")
+    live = bool(token) and _mcp_uid_for(token) == uid
+    return {
+        "addressSet": bool(token),
+        "addressLive": live,
+        "tools": [t["name"] for t in mcp_server.describe()],
+        "hint": "" if live else "Make a new address: the old one was regenerated or revoked.",
+    }
 
 
 @app.options("/mcp/{token}")
@@ -2197,11 +2212,14 @@ def mcp_block_app(app_key: str, user=Depends(verify_firebase_user)):
     app = apps.get(app_key) if isinstance(apps, dict) else None
     if not isinstance(app, dict):
         raise HTTPException(status_code=404, detail="That app has not used this address.")
-    rtdb.reference(f"{node}/blocked/{app_key}").set({
-        "name": app.get("name", ""),
-        "at": datetime.now(timezone.utc).isoformat(),
-    })
     rtdb.reference(f"{node}/apps/{app_key}").delete()
+    # A block would make the same app fail to connect for ever, and the platform reports
+    # that as "denied access", which looks like our address is broken. Regenerate is the
+    # only thing that should stop an app from coming back.
+    try:
+        rtdb.reference(f"{node}/blocked/{app_key}").delete()
+    except Exception:
+        pass
     return {"status": "revoked", "name": app.get("name", "")}
 
 
@@ -2877,6 +2895,21 @@ async def mcp_endpoint(request: Request, token: str = ""):
     if answer is None:
         return Response(status_code=202)
     return JSONResponse(content=answer)
+
+
+@app.get("/api/mcp/health")
+def mcp_health(user=Depends(verify_firebase_user)):
+    """Is the address live, and what does it offer. For when a platform says "denied"."""
+    uid = user["uid"]
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/link").get() or {}
+    token = str(stored.get("value") or "")
+    live = bool(token) and _mcp_uid_for(token) == uid
+    return {
+        "addressSet": bool(token),
+        "addressLive": live,
+        "tools": [t["name"] for t in mcp_server.describe()],
+        "hint": "" if live else "Make a new address: the old one was regenerated or revoked.",
+    }
 
 
 @app.options("/mcp/{token}")
