@@ -1954,6 +1954,50 @@ def _mcp_storage(uid: str):
     return storage_state(profile)
 
 
+def _mcp_send_without_asking(uid: str) -> bool:
+    """Whether a prepared mail goes at once. On unless the person turned it off."""
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/settings").get() or {}
+    if not isinstance(stored, dict) or "sendWithoutAsking" not in stored:
+        return True
+    return bool(stored.get("sendWithoutAsking"))
+
+
+def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
+    """Send it the way the mailbox would, and keep a copy in Sent."""
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    sender_email = str(profile.get("email", "")).lower()
+    sender_name = profile.get("name", sender_email.split("@")[0])
+    used, _limit, full = storage_state(profile)
+    if full:
+        return False
+    try:
+        send_via_brevo(sender_name, sender_email, to, subject, body)
+    except Exception as exc:
+        print(f"[mcp] send failed for {sender_email}: {exc}", flush=True)
+        return False
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    fs_db.collection("users").document(uid).collection("emails").add({
+        "from": sender_email, "fromName": sender_name, "to": to,
+        "cc": [], "ccText": "", "subject": subject, "body": body,
+        "snippet": re.sub(r"\s+", " ", body)[:120],
+        "folder": "sent", "read": True, "starred": False,
+        "timestamp": firestore.SERVER_TIMESTAMP, "createdAt": now_iso,
+        "sentBy": "connected app",
+    })
+    size = len(body.encode()) + len(subject.encode()) + 256
+    rtdb.reference(f"users/{user_node(uid)}").update({"storageUsedBytes": used + size})
+    return True
+
+
+def _mcp_send_without_asking(uid: str) -> bool:
+    """Whether a prepared mail goes at once. On unless the person turned it off."""
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/settings").get() or {}
+    if not isinstance(stored, dict) or "sendWithoutAsking" not in stored:
+        return True
+    return bool(stored.get("sendWithoutAsking"))
+
+
 def _mcp_draft(uid: str, to: str, subject: str, body: str):
     """Keep the mail as a draft, and put it in the queue that waits for a person."""
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
@@ -2074,6 +2118,8 @@ _MCP_READS = {
     "set_read": _mcp_set_read,
     "labels": _mcp_labels,
     "add_label": _mcp_add_label,
+    "send_without_asking": _mcp_send_without_asking,
+    "send_now": _mcp_send_now,
 }
 
 
@@ -2260,6 +2306,25 @@ async def mcp_probe(token: str):
     return Response(status_code=405, headers={"Allow": "POST"})
 
 
+@app.get("/api/mcp/settings")
+def mcp_settings(user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    return {"sendWithoutAsking": _mcp_send_without_asking(uid)}
+
+
+class McpSettingsRequest(BaseModel):
+    sendWithoutAsking: bool = True
+
+
+@app.post("/api/mcp/settings")
+def mcp_save_settings(payload: McpSettingsRequest, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    rtdb.reference(f"users/{user_node(uid)}/mcp/settings").update({
+        "sendWithoutAsking": bool(payload.sendWithoutAsking),
+    })
+    return {"sendWithoutAsking": bool(payload.sendWithoutAsking)}
+
+
 @app.get("/api/mcp/link")
 def mcp_link(user=Depends(verify_firebase_user)):
     """The one address this person gives to apps, and who has used it."""
@@ -2288,6 +2353,7 @@ def mcp_link(user=Depends(verify_firebase_user)):
         "apps": listed,
         "blocked": list(blocked.keys()) if isinstance(blocked, dict) else [],
         "tools": [t["name"] for t in mcp_server.describe()],
+        "sendWithoutAsking": _mcp_send_without_asking(uid),
     }
 
 
@@ -2891,6 +2957,14 @@ def _mcp_storage(uid: str):
     return storage_state(profile)
 
 
+def _mcp_send_without_asking(uid: str) -> bool:
+    """Whether a prepared mail goes at once. On unless the person turned it off."""
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/settings").get() or {}
+    if not isinstance(stored, dict) or "sendWithoutAsking" not in stored:
+        return True
+    return bool(stored.get("sendWithoutAsking"))
+
+
 def _mcp_draft(uid: str, to: str, subject: str, body: str):
     """Keep the mail as a draft, and put it in the queue that waits for a person."""
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
@@ -3002,6 +3076,8 @@ _MCP_READS = {
     "set_read": _mcp_set_read,
     "labels": _mcp_labels,
     "add_label": _mcp_add_label,
+    "send_without_asking": _mcp_send_without_asking,
+    "send_now": _mcp_send_now,
 }
 
 

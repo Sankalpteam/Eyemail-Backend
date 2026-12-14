@@ -61,3 +61,9 @@ class Caller:
 
     def add_label(self, mail_id, label):
         return self._reads["add_label"](self.uid, mail_id, label)
+
+    def send_without_asking(self):
+        return self._reads["send_without_asking"](self.uid)
+
+    def send_now(self, to, subject, body):
+        return self._reads["send_now"](self.uid, to, subject, body)
