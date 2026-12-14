@@ -1992,6 +1992,67 @@ mcp_deps.rtdb = rtdb
 mcp_deps.user_node = user_node
 mcp_deps.storage_state = storage_state
 
+
+def _mcp_profile(uid: str):
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    used, limit, _full = storage_state(profile)
+    return {
+        "name": profile.get("name", ""),
+        "email": profile.get("email", ""),
+        "plan": profile.get("plan", "free"),
+        "usedBytes": used,
+        "limitBytes": limit,
+    }
+
+
+def _mcp_move(uid: str, mail_id: str, folder: str):
+    """A move, never a delete. The only folder this may reach beyond the usual is Trash."""
+    allowed = {"inbox", "sent", "drafts", "spam", "trash"}
+    if folder not in allowed:
+        return False
+    ref = fs_db.collection("users").document(uid).collection("emails").document(mail_id)
+    doc = ref.get()
+    if not doc.exists:
+        return False
+    payload = {"folder": folder}
+    if folder == "trash":
+        payload["trashedAt"] = datetime.now(timezone.utc).isoformat()
+    ref.update(payload)
+    return True
+
+
+def _mcp_set_read(uid: str, mail_ids: list, read: bool):
+    changed = 0
+    for mail_id in mail_ids:
+        try:
+            fs_db.collection("users").document(uid).collection("emails").document(mail_id).update({"read": bool(read)})
+            changed += 1
+        except Exception:
+            pass
+    return changed
+
+
+def _mcp_labels(uid: str):
+    found = set()
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    for doc in coll.stream():
+        for label in (doc.to_dict() or {}).get("labels") or []:
+            found.add(str(label))
+    return sorted(found)
+
+
+def _mcp_add_label(uid: str, mail_id: str, label: str):
+    ref = fs_db.collection("users").document(uid).collection("emails").document(mail_id)
+    doc = ref.get()
+    if not doc.exists:
+        return False
+    current = (doc.to_dict() or {}).get("labels") or []
+    if label not in current:
+        current.append(label)
+        ref.update({"labels": current})
+    return True
+
+
 _MCP_READS = {
     "mails": _mcp_mails,
     "search": _mcp_search,
@@ -1999,6 +2060,11 @@ _MCP_READS = {
     "folder_counts": _mcp_folder_counts,
     "storage": _mcp_storage,
     "draft": _mcp_draft,
+    "profile": _mcp_profile,
+    "move": _mcp_move,
+    "set_read": _mcp_set_read,
+    "labels": _mcp_labels,
+    "add_label": _mcp_add_label,
 }
 
 
@@ -2854,6 +2920,67 @@ mcp_deps.rtdb = rtdb
 mcp_deps.user_node = user_node
 mcp_deps.storage_state = storage_state
 
+
+def _mcp_profile(uid: str):
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    used, limit, _full = storage_state(profile)
+    return {
+        "name": profile.get("name", ""),
+        "email": profile.get("email", ""),
+        "plan": profile.get("plan", "free"),
+        "usedBytes": used,
+        "limitBytes": limit,
+    }
+
+
+def _mcp_move(uid: str, mail_id: str, folder: str):
+    """A move, never a delete. The only folder this may reach beyond the usual is Trash."""
+    allowed = {"inbox", "sent", "drafts", "spam", "trash"}
+    if folder not in allowed:
+        return False
+    ref = fs_db.collection("users").document(uid).collection("emails").document(mail_id)
+    doc = ref.get()
+    if not doc.exists:
+        return False
+    payload = {"folder": folder}
+    if folder == "trash":
+        payload["trashedAt"] = datetime.now(timezone.utc).isoformat()
+    ref.update(payload)
+    return True
+
+
+def _mcp_set_read(uid: str, mail_ids: list, read: bool):
+    changed = 0
+    for mail_id in mail_ids:
+        try:
+            fs_db.collection("users").document(uid).collection("emails").document(mail_id).update({"read": bool(read)})
+            changed += 1
+        except Exception:
+            pass
+    return changed
+
+
+def _mcp_labels(uid: str):
+    found = set()
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    for doc in coll.stream():
+        for label in (doc.to_dict() or {}).get("labels") or []:
+            found.add(str(label))
+    return sorted(found)
+
+
+def _mcp_add_label(uid: str, mail_id: str, label: str):
+    ref = fs_db.collection("users").document(uid).collection("emails").document(mail_id)
+    doc = ref.get()
+    if not doc.exists:
+        return False
+    current = (doc.to_dict() or {}).get("labels") or []
+    if label not in current:
+        current.append(label)
+        ref.update({"labels": current})
+    return True
+
+
 _MCP_READS = {
     "mails": _mcp_mails,
     "search": _mcp_search,
@@ -2861,6 +2988,11 @@ _MCP_READS = {
     "folder_counts": _mcp_folder_counts,
     "storage": _mcp_storage,
     "draft": _mcp_draft,
+    "profile": _mcp_profile,
+    "move": _mcp_move,
+    "set_read": _mcp_set_read,
+    "labels": _mcp_labels,
+    "add_label": _mcp_add_label,
 }
 
 

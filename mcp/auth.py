@@ -46,3 +46,18 @@ class Caller:
 
     def draft(self, to, subject, body):
         return self._reads["draft"](self.uid, to, subject, body)
+
+    def profile(self):
+        return self._reads["profile"](self.uid)
+
+    def move(self, mail_id, folder):
+        return self._reads["move"](self.uid, mail_id, folder)
+
+    def set_read(self, mail_ids, read):
+        return self._reads["set_read"](self.uid, mail_ids, read)
+
+    def labels(self):
+        return self._reads["labels"](self.uid)
+
+    def add_label(self, mail_id, label):
+        return self._reads["add_label"](self.uid, mail_id, label)
