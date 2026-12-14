@@ -55,8 +55,12 @@ async def handle(payload, ctx):
     params = payload.get("params") or {}
 
     if method == "initialize":
+        asked = str(params.get("protocolVersion") or "")
+        known = {"2024-11-05", "2025-03-26", "2025-06-18"}
         return _result(req_id, {
-            "protocolVersion": PROTOCOL_VERSION,
+            # Echo a version the client offered when it is one we speak, so it does not
+            # give up after a handshake it did not understand.
+            "protocolVersion": asked if asked in known else PROTOCOL_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "eyemail", "version": "1.0.0"},
         })

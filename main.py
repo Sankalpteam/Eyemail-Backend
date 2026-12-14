@@ -2055,15 +2055,28 @@ async def mcp_endpoint(request: Request, token: str = ""):
     except Exception:
         return JSONResponse(status_code=400, content={"error": "JSON-RPC body expected."})
 
+
+    batched = isinstance(payload, list)
+    first = payload[0] if batched and payload else payload
     client_name = ""
-    if isinstance(payload, dict) and payload.get("method") == "initialize":
-        info = (payload.get("params") or {}).get("clientInfo") or {}
+    if isinstance(first, dict) and first.get("method") == "initialize":
+        info = (first.get("params") or {}).get("clientInfo") or {}
         client_name = str(info.get("name") or "") if isinstance(info, dict) else ""
     if _mcp_note_app(uid, client_name) is None:
         return JSONResponse(status_code=403, content={"error": "This app was disconnected from this mailbox."})
 
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     caller = Caller(uid, profile.get("email", ""), _MCP_READS)
+    if batched:
+        answers = []
+        for one in payload:
+            got = await mcp_server.handle(one, caller)
+            if got is not None:
+                answers.append(got)
+        if not answers:
+            return Response(status_code=202)
+        return JSONResponse(content=answers)
+
     answer = await mcp_server.handle(payload, caller)
     if answer is None:
         return Response(status_code=202)
@@ -2072,11 +2085,16 @@ async def mcp_endpoint(request: Request, token: str = ""):
 
 @app.get("/mcp/{token}")
 async def mcp_probe(token: str):
-    """Some clients look before they post. Say hello instead of 405."""
+    """No server initiated stream here, and saying so is what the protocol expects.
+
+    It used to answer with JSON. A client that opens this to listen then received a body
+    that is not a stream, and the connection went nowhere. 405 is the honest answer, and
+    the header tells the client what it may do instead.
+    """
     uid = _mcp_uid_for(token)
     if not uid:
         return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
-    return {"server": "eyemail", "protocol": "mcp", "tools": [t["name"] for t in mcp_server.describe()]}
+    return Response(status_code=405, headers={"Allow": "POST"})
 
 
 @app.get("/api/mcp/link")
@@ -2796,15 +2814,28 @@ async def mcp_endpoint(request: Request, token: str = ""):
     except Exception:
         return JSONResponse(status_code=400, content={"error": "JSON-RPC body expected."})
 
+
+    batched = isinstance(payload, list)
+    first = payload[0] if batched and payload else payload
     client_name = ""
-    if isinstance(payload, dict) and payload.get("method") == "initialize":
-        info = (payload.get("params") or {}).get("clientInfo") or {}
+    if isinstance(first, dict) and first.get("method") == "initialize":
+        info = (first.get("params") or {}).get("clientInfo") or {}
         client_name = str(info.get("name") or "") if isinstance(info, dict) else ""
     if _mcp_note_app(uid, client_name) is None:
         return JSONResponse(status_code=403, content={"error": "This app was disconnected from this mailbox."})
 
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     caller = Caller(uid, profile.get("email", ""), _MCP_READS)
+    if batched:
+        answers = []
+        for one in payload:
+            got = await mcp_server.handle(one, caller)
+            if got is not None:
+                answers.append(got)
+        if not answers:
+            return Response(status_code=202)
+        return JSONResponse(content=answers)
+
     answer = await mcp_server.handle(payload, caller)
     if answer is None:
         return Response(status_code=202)
