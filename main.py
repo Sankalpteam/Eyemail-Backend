@@ -2023,16 +2023,15 @@ def _mcp_note_app(uid: str, client_name: str):
     """Remember which app used the address, by the name it gives.
 
     The person never types a name: the app says who it is when it connects, and that is what
-    the list on screen shows. A blocked app is refused here, before any tool runs.
+    the list on screen shows. It never refuses a call: a name is a label, not a permission.
     """
     name = (client_name or "").strip()[:40]
     if not name or name.lower() in ("mcp", "unknown", "unknown app", "test"):
-        return None
+        return ""
     key = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or ""
     node = f"users/{user_node(uid)}/mcp"
     try:
         # A name is never a reason to refuse a connection.
-        pass
         app_ref = rtdb.reference(f"{node}/apps/{key}")
         current = app_ref.get() or {}
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -2087,8 +2086,8 @@ async def mcp_endpoint(request: Request, token: str = ""):
     if isinstance(first, dict) and first.get("method") == "initialize":
         info = (first.get("params") or {}).get("clientInfo") or {}
         client_name = str(info.get("name") or "") if isinstance(info, dict) else ""
-    if _mcp_note_app(uid, client_name) is None:
-        return JSONResponse(status_code=403, content={"error": "This app was disconnected from this mailbox."})
+    # Only a real refusal stops the call; an app with no name is simply not listed.
+    _mcp_note_app(uid, client_name)
 
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     caller = Caller(uid, profile.get("email", ""), _MCP_READS)
@@ -2925,8 +2924,8 @@ async def mcp_endpoint(request: Request, token: str = ""):
     if isinstance(first, dict) and first.get("method") == "initialize":
         info = (first.get("params") or {}).get("clientInfo") or {}
         client_name = str(info.get("name") or "") if isinstance(info, dict) else ""
-    if _mcp_note_app(uid, client_name) is None:
-        return JSONResponse(status_code=403, content={"error": "This app was disconnected from this mailbox."})
+    # Only a real refusal stops the call; an app with no name is simply not listed.
+    _mcp_note_app(uid, client_name)
 
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     caller = Caller(uid, profile.get("email", ""), _MCP_READS)
