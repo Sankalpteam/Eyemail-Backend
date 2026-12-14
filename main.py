@@ -65,6 +65,18 @@ INTERNAL_API_SECRET = os.environ.get("INTERNAL_API_SECRET", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 DOMAIN_NAME = "eyemail.in"
 FREE_STORAGE_LIMIT_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB Free Storage
+
+# What each plan gives, in bytes. The three plans on the site are these three numbers.
+PLAN_STORAGE_BYTES = {
+    "free": 1 * 1024 * 1024 * 1024,      # 1 GB
+    "basic": 2 * 1024 * 1024 * 1024,     # 2 GB, Rs 49
+    "business": 5 * 1024 * 1024 * 1024,  # 5 GB, Rs 99, with a domain
+}
+
+
+def plan_storage_bytes(plan: str) -> int:
+    """The ceiling for a plan. An unknown plan gets the free ceiling, never more."""
+    return PLAN_STORAGE_BYTES.get(str(plan or "free").lower(), FREE_STORAGE_LIMIT_BYTES)
 FREE_DAILY_EXTERNAL_LIMIT = int(os.environ.get("DAILY_EXTERNAL_LIMIT", "50"))
 PAID_DAILY_EXTERNAL_LIMIT = 500
 OTP_EXPIRY_SECONDS = 300  # 5 minutes
@@ -422,9 +434,14 @@ def spam_score(subject: str, body: str) -> tuple:
 
 
 def storage_state(profile: dict) -> tuple:
-    """(used, limit, is_full) for a profile node."""
-    used = int((profile or {}).get("storageUsedBytes", 0) or 0)
-    limit = int((profile or {}).get("storageLimitBytes", FREE_STORAGE_LIMIT_BYTES) or FREE_STORAGE_LIMIT_BYTES)
+    """(used, limit, is_full) for a profile node.
+
+    The plan decides the ceiling. A stored limit that disagrees with the plan is ignored
+    rather than trusted, so a plan change is one field and never a stale number.
+    """
+    profile = profile or {}
+    used = int(profile.get("storageUsedBytes", 0) or 0)
+    limit = plan_storage_bytes(profile.get("plan", "free"))
     return used, limit, used >= limit
 
 
@@ -517,7 +534,7 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
         "recoveryVerified": True,
         "plan": "free",
         "storageUsedBytes": 512,
-        "storageLimitBytes": FREE_STORAGE_LIMIT_BYTES,
+        "storageLimitBytes": plan_storage_bytes("free"),
         "createdAt": now_iso,
     }
 
