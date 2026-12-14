@@ -10,6 +10,7 @@ from email.parser import Parser
 from email.utils import parseaddr, getaddresses
 from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from pydantic import BaseModel, EmailStr, Field
@@ -1886,3 +1887,193 @@ def internal_send_mail(payload: InternalSendMailRequest, _=Depends(verify_intern
 
     send_via_brevo(sender_name, f"noreply@{DOMAIN_NAME}", to_email, subject, body)
     return {"status": "sent", "delivery": "brevo_free"}
+
+# ==============================================================================
+# 9. MCP SERVER (an assistant reads and prepares mail, with the person's token)
+# ==============================================================================
+# The tools live in mcp/tools/, one file each, and the protocol in mcp/server.py. This
+# section is the only glue: a token, the reads, and the two addresses.
+
+from mcp import deps as mcp_deps
+from mcp import server as mcp_server
+from mcp.auth import Caller, new_token, token_key
+
+
+def _mcp_mails(uid: str, folder: str, limit: int):
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    out = []
+    for doc in coll.where("folder", "==", folder).stream():
+        data = doc.to_dict() or {}
+        data["id"] = doc.id
+        out.append(data)
+    out.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
+    return out[:limit]
+
+
+def _mcp_search(uid: str, query: str, limit: int):
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    hits = []
+    for doc in coll.stream():
+        data = doc.to_dict() or {}
+        blob = " ".join(str(data.get(k, "")) for k in ("subject", "body", "from", "fromName", "to")).lower()
+        if query in blob:
+            data["id"] = doc.id
+            hits.append(data)
+    hits.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
+    return hits[:limit]
+
+
+def _mcp_mail(uid: str, mail_id: str):
+    doc = fs_db.collection("users").document(uid).collection("emails").document(mail_id).get()
+    if not doc.exists:
+        return None
+    data = doc.to_dict() or {}
+    data["id"] = doc.id
+    return data
+
+
+def _mcp_folder_counts(uid: str):
+    counts = {}
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    for folder in ("inbox", "sent", "drafts", "spam", "trash"):
+        try:
+            total = coll.where("folder", "==", folder).count().get()
+            counts[folder] = int(total[0][0].value)
+        except Exception:
+            counts[folder] = sum(1 for _ in coll.where("folder", "==", folder).stream())
+    return counts
+
+
+def _mcp_storage(uid: str):
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    return storage_state(profile)
+
+
+def _mcp_draft(uid: str, to: str, subject: str, body: str):
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    fs_db.collection("users").document(uid).collection("emails").add({
+        "from": profile.get("email", ""),
+        "fromName": profile.get("name", ""),
+        "to": to,
+        "cc": [], "ccText": "",
+        "subject": subject,
+        "body": body,
+        "snippet": re.sub(r"\s+", " ", body)[:120],
+        "folder": "drafts",
+        "read": True,
+        "starred": False,
+        "timestamp": firestore.SERVER_TIMESTAMP,
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
+        "preparedBy": "connected app",
+    })
+    return True
+
+
+mcp_deps.fs_db = fs_db
+mcp_deps.rtdb = rtdb
+mcp_deps.user_node = user_node
+mcp_deps.storage_state = storage_state
+
+_MCP_READS = {
+    "mails": _mcp_mails,
+    "search": _mcp_search,
+    "mail": _mcp_mail,
+    "folder_counts": _mcp_folder_counts,
+    "storage": _mcp_storage,
+    "draft": _mcp_draft,
+}
+
+
+def _mcp_uid_for(token: str):
+    if not token or not token.startswith("eym_"):
+        return None
+    entry = rtdb.reference(f"mcp_tokens/{token_key(token)}").get()
+    if not isinstance(entry, dict):
+        return None
+    return str(entry.get("uid") or "") or None
+
+
+@app.post("/mcp")
+@app.post("/mcp/{token}")
+async def mcp_endpoint(request: Request, token: str = ""):
+    """The connector address. One address per person, in the path."""
+    if not token:
+        header = request.headers.get("authorization") or ""
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    uid = _mcp_uid_for(token)
+    if not uid:
+        return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "JSON-RPC body expected."})
+
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    caller = Caller(uid, profile.get("email", ""), _MCP_READS)
+    answer = await mcp_server.handle(payload, caller)
+    if answer is None:
+        return Response(status_code=202)
+    return JSONResponse(content=answer)
+
+
+@app.get("/mcp/{token}")
+async def mcp_probe(token: str):
+    """Some clients look before they post. Say hello instead of 405."""
+    uid = _mcp_uid_for(token)
+    if not uid:
+        return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
+    return {"server": "eyemail", "protocol": "mcp", "tools": [t["name"] for t in mcp_server.describe()]}
+
+
+@app.get("/api/mcp/info")
+def mcp_info(user=Depends(verify_firebase_user)):
+    """What the Connections section shows: the address, and what it offers."""
+    uid = user["uid"]
+    existing = rtdb.reference(f"users/{user_node(uid)}/mcp/token").get() or {}
+    address = ""
+    if existing.get("value"):
+        address = f"https://eyemail-backend.onrender.com/mcp/{existing['value']}"
+    return {
+        "address": address,
+        "createdAt": existing.get("createdAt", ""),
+        "tools": mcp_server.describe(),
+    }
+
+
+@app.post("/api/mcp/token")
+def mcp_new_token(user=Depends(verify_firebase_user)):
+    """Make a fresh token, and retire the old one. Shown once, then only usable."""
+    uid = user["uid"]
+    old = rtdb.reference(f"users/{user_node(uid)}/mcp/token").get() or {}
+    if old.get("value"):
+        try:
+            rtdb.reference(f"mcp_tokens/{token_key(old['value'])}").delete()
+        except Exception:
+            pass
+
+    token = new_token()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rtdb.reference(f"mcp_tokens/{token_key(token)}").set({"uid": uid, "createdAt": now_iso})
+    rtdb.reference(f"users/{user_node(uid)}/mcp/token").set({"value": token, "createdAt": now_iso})
+    return {
+        "address": f"https://eyemail-backend.onrender.com/mcp/{token}",
+        "createdAt": now_iso,
+        "tools": mcp_server.describe(),
+    }
+
+
+@app.post("/api/mcp/revoke")
+def mcp_revoke(user=Depends(verify_firebase_user)):
+    """Cut every connected app off at once."""
+    uid = user["uid"]
+    old = rtdb.reference(f"users/{user_node(uid)}/mcp/token").get() or {}
+    if old.get("value"):
+        try:
+            rtdb.reference(f"mcp_tokens/{token_key(old['value'])}").delete()
+        except Exception:
+            pass
+    rtdb.reference(f"users/{user_node(uid)}/mcp").delete()
+    return {"status": "revoked"}
