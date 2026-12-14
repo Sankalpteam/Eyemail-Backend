@@ -1618,6 +1618,11 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
 # ==============================================================================
 # 6b. WEB PUSH (a notification when mail arrives, app closed)
 # ==============================================================================
+# The address people copy for a connector. Set CONNECTOR_BASE_URL to a name of our own
+# (for example https://mcp.eyemail.in) and the host that runs the service stops showing in
+# the one place a person reads it. The default keeps today's address working meanwhile.
+CONNECTOR_BASE_URL = os.getenv("CONNECTOR_BASE_URL", "https://eyemail-backend.onrender.com").rstrip("/")
+
 VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "").strip()
 VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:hello@eyemail.in").strip()
@@ -2001,8 +2006,10 @@ def _mcp_note_app(uid: str, client_name: str):
     The person never types a name: the app says who it is when it connects, and that is what
     the list on screen shows. A blocked app is refused here, before any tool runs.
     """
-    name = (client_name or "").strip()[:40] or "Unknown app"
-    key = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "unknown"
+    name = (client_name or "").strip()[:40]
+    if not name or name.lower() in ("mcp", "unknown", "unknown app", "test"):
+        return None
+    key = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or ""
     node = f"users/{user_node(uid)}/mcp"
     try:
         if rtdb.reference(f"{node}/blocked/{key}").get():
@@ -2084,7 +2091,7 @@ def mcp_link(user=Depends(verify_firebase_user)):
     listed.sort(key=lambda a: a.get("lastUsedAt", ""), reverse=True)
 
     return {
-        "address": f"https://eyemail-backend.onrender.com/mcp/{stored['value']}" if stored.get("value") else "",
+        "address": f"{CONNECTOR_BASE_URL}/mcp/{stored['value']}" if stored.get("value") else "",
         "createdAt": stored.get("createdAt", ""),
         "apps": listed,
         "blocked": list(blocked.keys()) if isinstance(blocked, dict) else [],
@@ -2115,7 +2122,7 @@ def mcp_make_link(user=Depends(verify_firebase_user)):
     # A new address means a clean list: the old apps can no longer reach anything.
     rtdb.reference(f"{node}/apps").delete()
     rtdb.reference(f"{node}/blocked").delete()
-    return {"address": f"https://eyemail-backend.onrender.com/mcp/{token}", "createdAt": now_iso}
+    return {"address": f"{CONNECTOR_BASE_URL}/mcp/{token}", "createdAt": now_iso}
 
 
 @app.post("/api/mcp/apps/{app_key}/revoke")
@@ -2137,14 +2144,25 @@ def mcp_block_app(app_key: str, user=Depends(verify_firebase_user)):
         "name": app.get("name", ""),
         "at": datetime.now(timezone.utc).isoformat(),
     })
-    return {"status": "blocked", "name": app.get("name", "")}
+    rtdb.reference(f"{node}/apps/{app_key}").delete()
+    return {"status": "revoked", "name": app.get("name", "")}
 
 
 @app.post("/api/mcp/apps/{app_key}/allow")
 def mcp_allow_app(app_key: str, user=Depends(verify_firebase_user)):
     """Let that app in again, for when it was blocked by mistake."""
     uid = user["uid"]
-    rtdb.reference(f"users/{user_node(uid)}/mcp/blocked/{app_key}").delete()
+    node = f"users/{user_node(uid)}/mcp"
+    blocked = rtdb.reference(f"{node}/blocked/{app_key}").get() or {}
+    rtdb.reference(f"{node}/blocked/{app_key}").delete()
+    # Back in the list as blocked-free, with the name it had, so the person sees what they allowed.
+    if isinstance(blocked, dict) and blocked.get("name"):
+        rtdb.reference(f"{node}/apps/{app_key}").update({
+            "name": blocked.get("name"),
+            "firstSeen": datetime.now(timezone.utc).isoformat(),
+            "lastUsedAt": "",
+            "uses": 0,
+        })
     return {"status": "allowed"}
 
 
@@ -2342,6 +2360,11 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
 # ==============================================================================
 # 6b. WEB PUSH (a notification when mail arrives, app closed)
 # ==============================================================================
+# The address people copy for a connector. Set CONNECTOR_BASE_URL to a name of our own
+# (for example https://mcp.eyemail.in) and the host that runs the service stops showing in
+# the one place a person reads it. The default keeps today's address working meanwhile.
+CONNECTOR_BASE_URL = os.getenv("CONNECTOR_BASE_URL", "https://eyemail-backend.onrender.com").rstrip("/")
+
 VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "").strip()
 VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:hello@eyemail.in").strip()
