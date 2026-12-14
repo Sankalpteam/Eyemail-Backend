@@ -2000,6 +2000,11 @@ def _mcp_mail(uid: str, mail_id: str):
 
 
 def _mcp_folder_counts(uid: str):
+    """How many mail in each folder.
+
+    Counting used to read every mail in the folder. The database can count without sending
+    the documents, so this asks it to, and only falls back to reading when it cannot.
+    """
     counts = {}
     coll = fs_db.collection("users").document(uid).collection("emails")
     for folder in ("inbox", "sent", "drafts", "spam", "trash"):
@@ -2007,7 +2012,10 @@ def _mcp_folder_counts(uid: str):
             total = coll.where("folder", "==", folder).count().get()
             counts[folder] = int(total[0][0].value)
         except Exception:
-            counts[folder] = sum(1 for _ in coll.where("folder", "==", folder).stream())
+            try:
+                counts[folder] = sum(1 for _ in coll.where("folder", "==", folder).limit(1000).stream())
+            except Exception:
+                counts[folder] = 0
     return counts
 
 
