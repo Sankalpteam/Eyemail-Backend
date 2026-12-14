@@ -1992,23 +1992,33 @@ def _mcp_uid_for(token: str):
     entry = rtdb.reference(f"mcp_tokens/{token_key(token)}").get()
     if not isinstance(entry, dict):
         return None
-    uid = str(entry.get("uid") or "") or None
-    app_id = str(entry.get("appId") or "")
-    if uid and app_id:
-        # The app record is the permission. Without it the token is worthless.
-        if not rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}").get():
+    return str(entry.get("uid") or "") or None
+
+
+def _mcp_note_app(uid: str, client_name: str):
+    """Remember which app used the address, by the name it gives.
+
+    The person never types a name: the app says who it is when it connects, and that is what
+    the list on screen shows. A blocked app is refused here, before any tool runs.
+    """
+    name = (client_name or "").strip()[:40] or "Unknown app"
+    key = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "unknown"
+    node = f"users/{user_node(uid)}/mcp"
+    try:
+        if rtdb.reference(f"{node}/blocked/{key}").get():
             return None
-        # A record of use is what makes "who is reading my mail" answerable.
-        try:
-            app_ref = rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}")
-            current = app_ref.get() or {}
-            app_ref.update({
-                "lastUsedAt": datetime.now(timezone.utc).isoformat(),
-                "uses": int(current.get("uses", 0) or 0) + 1,
-            })
-        except Exception:
-            pass
-    return uid
+        app_ref = rtdb.reference(f"{node}/apps/{key}")
+        current = app_ref.get() or {}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        app_ref.update({
+            "name": name,
+            "firstSeen": current.get("firstSeen") or now_iso,
+            "lastUsedAt": now_iso,
+            "uses": int(current.get("uses", 0) or 0) + 1,
+        })
+    except Exception as exc:
+        print(f"[mcp] could not note the app: {exc}", flush=True)
+    return key
 
 
 @app.post("/mcp")
@@ -2027,6 +2037,13 @@ async def mcp_endpoint(request: Request, token: str = ""):
     except Exception:
         return JSONResponse(status_code=400, content={"error": "JSON-RPC body expected."})
 
+    client_name = ""
+    if isinstance(payload, dict) and payload.get("method") == "initialize":
+        info = (payload.get("params") or {}).get("clientInfo") or {}
+        client_name = str(info.get("name") or "") if isinstance(info, dict) else ""
+    if _mcp_note_app(uid, client_name) is None:
+        return JSONResponse(status_code=403, content={"error": "This app was disconnected from this mailbox."})
+
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     caller = Caller(uid, profile.get("email", ""), _MCP_READS)
     answer = await mcp_server.handle(payload, caller)
@@ -2044,97 +2061,91 @@ async def mcp_probe(token: str):
     return {"server": "eyemail", "protocol": "mcp", "tools": [t["name"] for t in mcp_server.describe()]}
 
 
-@app.get("/api/mcp/apps")
-def mcp_apps(user=Depends(verify_firebase_user)):
-    """Every app this person has connected. Never the token itself, only what it may do."""
+@app.get("/api/mcp/link")
+def mcp_link(user=Depends(verify_firebase_user)):
+    """The one address this person gives to apps, and who has used it."""
     uid = user["uid"]
-    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/apps").get() or {}
-    out = []
-    if isinstance(stored, dict):
-        for app_id, app in stored.items():
+    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/link").get() or {}
+    apps = rtdb.reference(f"users/{user_node(uid)}/mcp/apps").get() or {}
+    blocked = rtdb.reference(f"users/{user_node(uid)}/mcp/blocked").get() or {}
+
+    listed = []
+    if isinstance(apps, dict):
+        for key, app in apps.items():
             if not isinstance(app, dict):
                 continue
-            out.append({
-                "id": app_id,
-                "name": app.get("name", "Connected app"),
-                "createdAt": app.get("createdAt", ""),
+            listed.append({
+                "key": key,
+                "name": app.get("name", "Unknown app"),
+                "firstSeen": app.get("firstSeen", ""),
                 "lastUsedAt": app.get("lastUsedAt", ""),
                 "uses": int(app.get("uses", 0) or 0),
-                "tools": app.get("tools", []),
             })
-    out.sort(key=lambda a: a.get("createdAt", ""), reverse=True)
-    return {"apps": out, "availableTools": [t["name"] for t in mcp_server.describe()]}
+    listed.sort(key=lambda a: a.get("lastUsedAt", ""), reverse=True)
 
-
-class ConnectAppRequest(BaseModel):
-    name: str = ""
-
-
-@app.post("/api/mcp/apps")
-def mcp_connect_app(payload: ConnectAppRequest, user=Depends(verify_firebase_user)):
-    """Make an address for one app.
-
-    The token is shown once and never again: what is stored is a hash, so a database read
-    cannot hand out a working address. If it is lost, the person makes a new one, which is
-    the safer trade than keeping a live secret on the server.
-    """
-    uid = user["uid"]
-    name = (payload.name or "").strip()[:40] or "Connected app"
-    token = new_token()
-    now_iso = datetime.now(timezone.utc).isoformat()
-    app_id = secrets.token_hex(8)
-
-    rtdb.reference(f"mcp_tokens/{token_key(token)}").set({"uid": uid, "appId": app_id})
-    rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}").set({
-        "name": name,
-        "tokenKey": token_key(token),
-        "createdAt": now_iso,
-        "lastUsedAt": "",
-        "uses": 0,
-        "tools": [t["name"] for t in mcp_server.describe()],
-    })
     return {
-        "id": app_id,
-        "name": name,
-        "address": f"https://eyemail-backend.onrender.com/mcp/{token}",
-        "shownOnce": True,
+        "address": f"https://eyemail-backend.onrender.com/mcp/{stored['value']}" if stored.get("value") else "",
+        "createdAt": stored.get("createdAt", ""),
+        "apps": listed,
+        "blocked": list(blocked.keys()) if isinstance(blocked, dict) else [],
         "tools": [t["name"] for t in mcp_server.describe()],
     }
 
 
-@app.post("/api/mcp/apps/{app_id}/revoke")
-def mcp_revoke_app(app_id: str, user=Depends(verify_firebase_user)):
-    """Cut one app off: its record goes, and so does the token that pointed at it."""
+@app.post("/api/mcp/link")
+def mcp_make_link(user=Depends(verify_firebase_user)):
+    """Make the address, or regenerate it.
+
+    Regenerating is the big switch: a new address, and every app that was using the old one
+    is cut off at once, because the old address stops existing.
+    """
     uid = user["uid"]
-    app_ref = rtdb.reference(f"users/{user_node(uid)}/mcp/apps/{app_id}")
-    record = app_ref.get()
-    if not record:
-        raise HTTPException(status_code=404, detail="That app is not connected.")
-    key = str(record.get("tokenKey") or "")
-    if key:
+    node = f"users/{user_node(uid)}/mcp"
+    old = rtdb.reference(f"{node}/link").get() or {}
+    if old.get("value"):
         try:
-            rtdb.reference(f"mcp_tokens/{key}").delete()
+            rtdb.reference(f"mcp_tokens/{token_key(old['value'])}").delete()
         except Exception:
             pass
-    app_ref.delete()
-    return {"status": "revoked", "id": app_id}
+
+    token = new_token()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rtdb.reference(f"mcp_tokens/{token_key(token)}").set({"uid": uid})
+    rtdb.reference(f"{node}/link").set({"value": token, "createdAt": now_iso})
+    # A new address means a clean list: the old apps can no longer reach anything.
+    rtdb.reference(f"{node}/apps").delete()
+    rtdb.reference(f"{node}/blocked").delete()
+    return {"address": f"https://eyemail-backend.onrender.com/mcp/{token}", "createdAt": now_iso}
 
 
-@app.post("/api/mcp/revoke")
-def mcp_revoke_all(user=Depends(verify_firebase_user)):
-    """Cut every connected app off at once."""
+@app.post("/api/mcp/apps/{app_key}/revoke")
+def mcp_block_app(app_key: str, user=Depends(verify_firebase_user)):
+    """Stop one app, without touching the others.
+
+    With one address per person, this is a block by the name the app announces itself with.
+    Said plainly: a different app could announce the same name, and the same app could
+    announce a different one, so this is a lock on a door, not a wall. Regenerating the
+    address is the wall.
+    """
     uid = user["uid"]
-    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/apps").get() or {}
-    if isinstance(stored, dict):
-        for _app_id, app in stored.items():
-            key = str((app or {}).get("tokenKey") or "") if isinstance(app, dict) else ""
-            if key:
-                try:
-                    rtdb.reference(f"mcp_tokens/{key}").delete()
-                except Exception:
-                    pass
-    rtdb.reference(f"users/{user_node(uid)}/mcp").delete()
-    return {"status": "revoked"}
+    node = f"users/{user_node(uid)}/mcp"
+    apps = rtdb.reference(f"{node}/apps").get() or {}
+    app = apps.get(app_key) if isinstance(apps, dict) else None
+    if not isinstance(app, dict):
+        raise HTTPException(status_code=404, detail="That app has not used this address.")
+    rtdb.reference(f"{node}/blocked/{app_key}").set({
+        "name": app.get("name", ""),
+        "at": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"status": "blocked", "name": app.get("name", "")}
+
+
+@app.post("/api/mcp/apps/{app_key}/allow")
+def mcp_allow_app(app_key: str, user=Depends(verify_firebase_user)):
+    """Let that app in again, for when it was blocked by mistake."""
+    uid = user["uid"]
+    rtdb.reference(f"users/{user_node(uid)}/mcp/blocked/{app_key}").delete()
+    return {"status": "allowed"}
 
 
 # ==============================================================================
@@ -2739,6 +2750,13 @@ async def mcp_endpoint(request: Request, token: str = ""):
         payload = await request.json()
     except Exception:
         return JSONResponse(status_code=400, content={"error": "JSON-RPC body expected."})
+
+    client_name = ""
+    if isinstance(payload, dict) and payload.get("method") == "initialize":
+        info = (payload.get("params") or {}).get("clientInfo") or {}
+        client_name = str(info.get("name") or "") if isinstance(info, dict) else ""
+    if _mcp_note_app(uid, client_name) is None:
+        return JSONResponse(status_code=403, content={"error": "This app was disconnected from this mailbox."})
 
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     caller = Caller(uid, profile.get("email", ""), _MCP_READS)
