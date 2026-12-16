@@ -1598,7 +1598,7 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     score, reasons = spam_score(subject, body)
     target_folder = "spam" if score >= SPAM_THRESHOLD else "inbox"
 
-    fs_db.collection("users").document(target_uid).collection("emails").add({
+    stored_ref = fs_db.collection("users").document(target_uid).collection("emails").add({
         "from": sender_email,
         "fromName": sender_name or sender_email,
         "to": to_email,
@@ -1633,7 +1633,8 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         # stop the phone from being told, and vice versa.
         fcm_sent, fcm_error = 0, ""
         try:
-            fcm_sent = send_fcm(target_uid, sender_name or sender_email, subject or "(no subject)")
+            fcm_sent = send_fcm(target_uid, sender_name or sender_email, subject or "(no subject)",
+                                getattr(stored_ref, "id", "") or "")
         except Exception as exc:
             fcm_error = str(exc)[:200]
         try:
@@ -1738,7 +1739,7 @@ class FcmTokenRequest(BaseModel):
     token: str
 
 
-def send_fcm(uid: str, title: str, body: str) -> int:
+def send_fcm(uid: str, title: str, body: str, mail_id: str = "") -> int:
     """One notification to every phone this account registered. Returns how many went."""
     if messaging is None:
         return 0
@@ -1758,7 +1759,7 @@ def send_fcm(uid: str, title: str, body: str) -> int:
                     # hidden in a channel nobody chose. The data copy is what the app
                     # draws when it is open. The app never draws twice.
                     notification=messaging.Notification(title=title, body=body),
-                    data={"title": title, "body": body},
+                    data={"title": title, "body": body, **({"mailId": mail_id} if mail_id else {})},
                     android=messaging.AndroidConfig(
                         priority="high",
                         ttl=86400,
