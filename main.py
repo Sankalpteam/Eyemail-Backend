@@ -10,7 +10,7 @@ from email.parser import Parser
 from email.utils import parseaddr, getaddresses
 from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from pydantic import BaseModel, EmailStr, Field
@@ -1966,6 +1966,11 @@ class OAuthRevokeRequest(BaseModel):
     token: str = ""
 
 
+ALLOW_PAGE_URL = os.environ.get(
+    "ALLOW_PAGE_URL", "https://eyemail.indoworkspace.in/connector/allow/"
+).rstrip("/")
+
+
 def _oauth_base() -> str:
     return str(CONNECTOR_BASE_URL or "").rstrip("/")
 
@@ -2014,6 +2019,41 @@ def oauth_register(payload: OAuthRegisterRequest):
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
     }
+
+
+@app.get("/mcp/oauth/authorize")
+def oauth_authorize_page(request: Request):
+    """The address an app sends the browser to.
+
+    A sign in is a GET, because the browser is the one that goes there. Opening it used to
+    answer "Method Not Allowed", which is what the person saw. Now it checks the app and the
+    return address, and hands the browser to our own allow page with the same details.
+    """
+    q = request.query_params
+    client_id = (q.get("client_id") or "").strip()
+    redirect_uri = (q.get("redirect_uri") or "").strip()
+    client = rtdb.reference(f"mcp_oauth_clients/{client_id}").get()
+    if not isinstance(client, dict):
+        return Response(
+            content=("<h1>Unknown app</h1><p>Start again from the app you want to connect.</p>"),
+            status_code=400, media_type="text/html",
+        )
+    if redirect_uri not in (client.get("redirectUris") or []):
+        return Response(
+            content=("<h1>Wrong return address</h1><p>This app did not register that address.</p>"),
+            status_code=400, media_type="text/html",
+        )
+
+    from urllib.parse import urlencode
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": q.get("state") or "",
+        "code_challenge": q.get("code_challenge") or "",
+        "code_challenge_method": q.get("code_challenge_method") or "S256",
+        "client_name": client.get("clientName") or "An app",
+    }
+    return RedirectResponse(f"{ALLOW_PAGE_URL}?{urlencode(params)}", status_code=302)
 
 
 @app.post("/mcp/oauth/authorize")
