@@ -1971,6 +1971,21 @@ ALLOW_PAGE_URL = os.environ.get(
 ).rstrip("/")
 
 
+def _oauth_note(client_id: str, step: str, ok: bool, detail: str = ""):
+    """Keep the last step of each app's sign in, so a failure can be read, not guessed."""
+    if not client_id:
+        return
+    try:
+        rtdb.reference(f"mcp_oauth_log/{client_id}").update({
+            "step": step,
+            "ok": bool(ok),
+            "detail": str(detail)[:120],
+            "at": datetime.now(timezone.utc).isoformat(),
+        })
+    except Exception:
+        pass
+
+
 def _oauth_base() -> str:
     return str(CONNECTOR_BASE_URL or "").rstrip("/")
 
@@ -2118,6 +2133,7 @@ async def _oauth_payload(request: Request) -> dict:
 @app.post("/mcp/oauth/token")
 async def oauth_token(request: Request):
     raw = await _oauth_payload(request)
+    _oauth_note(str(raw.get("client_id") or ""), "token", True, str(raw.get("grant_type") or ""))
     payload = OAuthTokenRequest(**{
         k: raw.get(k) for k in (
             "grant_type", "code", "client_id", "redirect_uri", "code_verifier", "refresh_token"
@@ -2136,9 +2152,13 @@ async def oauth_token(request: Request):
     if mcp_oauth.is_expired(entry.get("expiresAt")):
         code_ref.delete()
         raise HTTPException(status_code=400, detail="That code has expired. Start again.")
-    if entry.get("redirectUri") != payload.redirect_uri:
+    # The specification lets a client leave the return address out of the exchange, because it
+    # already sent it when the code was made. Demanding it here is what made a real client's
+    # exchange fail, and the app reported that as account linking being required.
+    if payload.redirect_uri and entry.get("redirectUri") != payload.redirect_uri:
         raise HTTPException(status_code=400, detail="The return address does not match.")
     if entry.get("challenge") and not mcp_oauth.pkce_ok(payload.code_verifier, entry["challenge"]):
+        _oauth_note(entry.get("clientId", ""), "token", False, "code check failed")
         raise HTTPException(status_code=400, detail="The code check failed.")
     code_ref.delete()
     return _oauth_issue(entry["uid"], entry.get("clientId", ""))
@@ -2170,6 +2190,15 @@ def _oauth_issue(uid: str, client_id: str):
         "refresh_token": refresh,
         "scope": mcp_oauth.SCOPE,
     }
+
+
+@app.get("/mcp/oauth/last/{client_id}")
+def oauth_last(client_id: str):
+    """What the last step of this app's sign in was, for when a platform says it failed."""
+    entry = rtdb.reference(f"mcp_oauth_log/{client_id}").get()
+    if not isinstance(entry, dict):
+        return {"seen": False}
+    return {"seen": True, **entry}
 
 
 @app.post("/mcp/oauth/revoke")
