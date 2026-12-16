@@ -2117,19 +2117,34 @@ def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(
 
 
 async def _oauth_payload(request: Request) -> dict:
-    """OAuth asks in a form, not in JSON.
+    """Read a token request whatever shape it arrives in.
 
-    A token request is sent as application/x-www-form-urlencoded by every client that follows
-    the specification. Taking only JSON is why the exchange failed after Allow, and the app
-    reported that as "account linking is required".
+    The specification says a form, and one client sent something else, which arrived empty and
+    was then refused for a missing code. Reading the raw body and trying the shapes in turn is
+    the only way to be sure, and the content type is kept so a failure can be read.
     """
     ctype = (request.headers.get("content-type") or "").lower()
-    if "application/json" in ctype:
+    try:
+        raw_bytes = await request.body()
+    except Exception:
+        raw_bytes = b""
+    text = raw_bytes.decode("utf-8", "replace").strip()
+
+    if text.startswith("{"):
         try:
-            body = await request.json()
-            return body if isinstance(body, dict) else {}
+            body = _json.loads(text)
+            if isinstance(body, dict):
+                return body
         except Exception:
-            return {}
+            pass
+
+    if text and "=" in text:
+        from urllib.parse import parse_qsl
+        try:
+            return dict(parse_qsl(text, keep_blank_values=True))
+        except Exception:
+            pass
+
     try:
         form = await request.form()
         return {k: v for k, v in form.items()}
@@ -2140,7 +2155,12 @@ async def _oauth_payload(request: Request) -> dict:
 @app.post("/mcp/oauth/token")
 async def oauth_token(request: Request):
     raw = await _oauth_payload(request)
-    _oauth_note(str(raw.get("client_id") or ""), "token", True, str(raw.get("grant_type") or ""))
+    _oauth_note(
+        str(raw.get("client_id") or ""),
+        "token",
+        True,
+        f"ctype={(request.headers.get('content-type') or '')[:40]} keys={','.join(sorted(raw.keys()))[:60]}",
+    )
     payload = OAuthTokenRequest(**{
         k: raw.get(k) for k in (
             "grant_type", "code", "client_id", "redirect_uri", "code_verifier", "refresh_token"
