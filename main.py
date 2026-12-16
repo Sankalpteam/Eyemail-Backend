@@ -1932,6 +1932,177 @@ def internal_send_mail(payload: InternalSendMailRequest, _=Depends(verify_intern
     send_via_brevo(sender_name, f"noreply@{DOMAIN_NAME}", to_email, subject, body)
     return {"status": "sent", "delivery": "brevo_free"}
 
+
+# ==============================================================================
+# 9b. THE SIGN IN (OAuth for a public listing, beside the address that works)
+# ==============================================================================
+from mcp import oauth as mcp_oauth
+
+
+class OAuthRegisterRequest(BaseModel):
+    client_name: str = ""
+    redirect_uris: List[str] = []
+
+
+class OAuthAuthorizeRequest(BaseModel):
+    client_id: str = ""
+    redirect_uri: str = ""
+    state: str = ""
+    allow: bool = True
+    code_challenge: str = ""
+    code_challenge_method: str = "S256"
+
+
+class OAuthTokenRequest(BaseModel):
+    grant_type: str = "authorization_code"
+    code: str = ""
+    client_id: str = ""
+    redirect_uri: str = ""
+    code_verifier: str = ""
+    refresh_token: str = ""
+
+
+class OAuthRevokeRequest(BaseModel):
+    token: str = ""
+
+
+def _oauth_base() -> str:
+    return str(CONNECTOR_BASE_URL or "").rstrip("/")
+
+
+def _oauth_uid_for(token: str):
+    """The person behind an OAuth token, or None. Only the hash is looked up."""
+    if not token or len(token) < 20:
+        return None
+    entry = rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(token)}").get()
+    if not isinstance(entry, dict):
+        return None
+    if mcp_oauth.is_expired(entry.get("expiresAt")):
+        return None
+    return str(entry.get("uid") or "") or None
+
+
+@app.get("/.well-known/oauth-protected-resource")
+def oauth_protected_resource():
+    resource, _server = mcp_oauth.documents(_oauth_base())
+    return resource
+
+
+@app.get("/.well-known/oauth-authorization-server")
+def oauth_authorization_server():
+    _resource, server = mcp_oauth.documents(_oauth_base())
+    return server
+
+
+@app.post("/mcp/oauth/register")
+def oauth_register(payload: OAuthRegisterRequest):
+    """An app registers itself and gets a client id. No secret: this is a public client."""
+    uris = [u.strip() for u in (payload.redirect_uris or []) if str(u).strip().startswith("https://")]
+    if not uris:
+        raise HTTPException(status_code=400, detail="A redirect address starting with https:// is required.")
+    client_id = mcp_oauth.new_client_id()
+    rtdb.reference(f"mcp_oauth_clients/{client_id}").set({
+        "clientName": (payload.client_name or "An app").strip()[:60],
+        "redirectUris": uris[:10],
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return {
+        "client_id": client_id,
+        "client_name": (payload.client_name or "An app").strip()[:60],
+        "redirect_uris": uris[:10],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }
+
+
+@app.post("/mcp/oauth/authorize")
+def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(None)):
+    """The person pressed Allow, or did not. The app's name is remembered from here on."""
+    client = rtdb.reference(f"mcp_oauth_clients/{payload.client_id}").get()
+    if not isinstance(client, dict):
+        raise HTTPException(status_code=400, detail="Unknown app. Start again from the app.")
+    allowed_uris = client.get("redirectUris") or []
+    if payload.redirect_uri not in allowed_uris:
+        raise HTTPException(status_code=400, detail="That return address is not the one this app registered.")
+
+    def back(**params):
+        sep = "&" if "?" in payload.redirect_uri else "?"
+        query = "&".join(f"{k}={v}" for k, v in params.items() if v)
+        return {"redirect": f"{payload.redirect_uri}{sep}{query}"}
+
+    if not payload.allow:
+        return back(error="access_denied", state=payload.state)
+
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Sign in to allow an app.")
+    try:
+        who = auth.verify_id_token(authorization.split("Bearer ")[1].strip())
+    except Exception:
+        raise HTTPException(status_code=401, detail="Sign in again to allow an app.")
+    uid = who.get("uid", "")
+
+    code = mcp_oauth.new_secret(24)
+    rtdb.reference(f"mcp_oauth_codes/{mcp_oauth.hash_token(code)}").set({
+        "uid": uid,
+        "clientId": payload.client_id,
+        "redirectUri": payload.redirect_uri,
+        "challenge": payload.code_challenge,
+        "expiresAt": mcp_oauth.code_expiry(),
+    })
+    _mcp_note_app(uid, client.get("clientName") or "An app")
+    return back(code=code, state=payload.state)
+
+
+@app.post("/mcp/oauth/token")
+def oauth_token(payload: OAuthTokenRequest):
+    if payload.grant_type == "refresh_token":
+        entry = rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(payload.refresh_token)}").get()
+        if not isinstance(entry, dict) or mcp_oauth.is_expired(entry.get("refreshExpiresAt")):
+            raise HTTPException(status_code=400, detail="That refresh token is not valid any more.")
+        return _oauth_issue(entry["uid"], entry.get("clientId", ""))
+
+    code_ref = rtdb.reference(f"mcp_oauth_codes/{mcp_oauth.hash_token(payload.code)}")
+    entry = code_ref.get()
+    if not isinstance(entry, dict):
+        raise HTTPException(status_code=400, detail="That code is not valid any more.")
+    if mcp_oauth.is_expired(entry.get("expiresAt")):
+        code_ref.delete()
+        raise HTTPException(status_code=400, detail="That code has expired. Start again.")
+    if entry.get("redirectUri") != payload.redirect_uri:
+        raise HTTPException(status_code=400, detail="The return address does not match.")
+    if entry.get("challenge") and not mcp_oauth.pkce_ok(payload.code_verifier, entry["challenge"]):
+        raise HTTPException(status_code=400, detail="The code check failed.")
+    code_ref.delete()
+    return _oauth_issue(entry["uid"], entry.get("clientId", ""))
+
+
+def _oauth_issue(uid: str, client_id: str):
+    access = mcp_oauth.new_secret(32)
+    refresh = mcp_oauth.new_secret(32)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(access)}").set({
+        "uid": uid,
+        "clientId": client_id,
+        "expiresAt": mcp_oauth.token_expiry(),
+        "refreshExpiresAt": mcp_oauth.token_expiry() + mcp_oauth.TOKEN_LIFE_SECONDS,
+        "createdAt": now_iso,
+    })
+    return {
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": mcp_oauth.TOKEN_LIFE_SECONDS,
+        "refresh_token": refresh,
+        "scope": mcp_oauth.SCOPE,
+    }
+
+
+@app.post("/mcp/oauth/revoke")
+def oauth_revoke(payload: OAuthRevokeRequest):
+    rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(payload.token)}").delete()
+    return {"status": "revoked"}
+
+
 # ==============================================================================
 # 9. MCP SERVER (an assistant reads and prepares mail, with the person's token)
 # ==============================================================================
@@ -2310,6 +2481,10 @@ async def mcp_endpoint(request: Request, token: str = ""):
         header = request.headers.get("authorization") or ""
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
     uid = _mcp_uid_for(token)
+    if not uid:
+        # The second way in: a token from the sign in. An unknown one still answers with the
+        # same sentence as before, so nothing about the address road changes.
+        uid = _oauth_uid_for(token)
     if not uid:
         # A refusal is recorded against nothing, because there is no account to record it
         # against. That is itself the answer: the address is not one of ours any more.
