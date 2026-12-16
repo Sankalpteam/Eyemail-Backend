@@ -2254,6 +2254,137 @@ async def oauth_revoke(request: Request):
     return {"status": "revoked"}
 
 
+
+# ==============================================================================
+# 10. BILLING (a plan is granted from the provider's word, never from the page)
+# ==============================================================================
+from payments import cashfree as billing
+
+
+class BillingOrderRequest(BaseModel):
+    plan: str = "basic"
+
+
+def _billing_plan_from_amount(amount: float) -> str:
+    for plan, price in billing.PLAN_PRICES.items():
+        if abs(float(price) - float(amount)) < 0.01:
+            return plan
+    return ""
+
+
+@app.get("/api/billing/status")
+def billing_status(user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    last = rtdb.reference(f"users/{user_node(uid)}/billing/last").get() or {}
+    return {
+        "plan": profile.get("plan", "free"),
+        "planEndsAt": profile.get("planEndsAt", ""),
+        "configured": billing.configured(),
+        "last": last,
+        "prices": billing.PLAN_PRICES,
+    }
+
+
+@app.post("/api/billing/order")
+def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_firebase_user)):
+    """Start a payment. The page gets a session, and the plan waits for the webhook."""
+    uid = user["uid"]
+    plan = str(payload.plan or "").lower()
+    if plan not in billing.PLAN_PRICES:
+        raise HTTPException(status_code=400, detail="That plan is not on sale.")
+    if not billing.configured():
+        raise HTTPException(status_code=503, detail="Payments are not switched on yet.")
+
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    order_id = f"eym_{plan}_{uid[-6:]}_{int(time.time())}"
+    try:
+        order = billing.create_order(
+            order_id=order_id,
+            amount=billing.PLAN_PRICES[plan],
+            customer_id=uid,
+            email=str(profile.get("email") or ""),
+            phone=str(profile.get("mobile") or ""),
+            return_url=f"{CONNECTOR_BASE_URL}/api/billing/done?order={order_id}",
+        )
+    except Exception as exc:
+        print(f"[billing] order failed for {uid}: {exc}", flush=True)
+        raise HTTPException(status_code=502, detail="The payment could not be started.")
+
+    rtdb.reference(f"billing_orders/{order_id}").set({
+        "uid": uid,
+        "plan": plan,
+        "amount": billing.PLAN_PRICES[plan],
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+        "status": "created",
+    })
+    return {
+        "orderId": order_id,
+        "amount": billing.PLAN_PRICES[plan],
+        "sessionId": order.get("payment_session_id", ""),
+        "env": billing.ENV,
+    }
+
+
+@app.get("/api/billing/done")
+def billing_done(order: str = ""):
+    """Where the provider sends the person back. It says nothing about the money."""
+    return Response(
+        content=("<h1>Thank you</h1><p>The plan is switched on when the payment is confirmed, "
+                 "which usually takes a few seconds. Close this and reopen the mailbox.</p>"),
+        media_type="text/html",
+    )
+
+
+@app.post("/webhook/cashfree")
+async def cashfree_webhook(request: Request):
+    """The only place a plan is granted. A body without our signature is ignored."""
+    raw = await request.body()
+    stamp = request.headers.get("x-webhook-timestamp") or ""
+    sig = request.headers.get("x-webhook-signature") or ""
+    if not billing.signature_ok(raw, stamp, sig):
+        raise HTTPException(status_code=403, detail="That webhook is not signed by the provider.")
+
+    try:
+        body = _json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Webhook body must be JSON.")
+
+    info = billing.order_of(body)
+    order_id = info["orderId"]
+    stored = rtdb.reference(f"billing_orders/{order_id}").get()
+    if not isinstance(stored, dict):
+        return {"status": "unknown order"}
+
+    uid = str(stored.get("uid") or "")
+    plan = str(stored.get("plan") or "")
+    paid = info["status"].upper() in ("SUCCESS", "PAID") or "SUCCESS" in info["type"].upper()
+
+    if not paid:
+        rtdb.reference(f"billing_orders/{order_id}").update({"status": "not paid", "seen": info})
+        return {"status": "not paid"}
+
+    # A webhook can arrive twice; the second one must not extend the plan again.
+    if stored.get("status") == "paid":
+        return {"status": "already granted"}
+
+    now = datetime.now(timezone.utc)
+    ends = (now + timedelta(days=billing.PLAN_DAYS)).isoformat()
+    rtdb.reference(f"users/{user_node(uid)}").update({"plan": plan, "planEndsAt": ends})
+    rtdb.reference(f"billing_orders/{order_id}").update({
+        "status": "paid",
+        "paidAt": now.isoformat(),
+        "reference": info["reference"],
+    })
+    rtdb.reference(f"users/{user_node(uid)}/billing/last").set({
+        "plan": plan,
+        "amount": stored.get("amount"),
+        "at": now.isoformat(),
+        "orderId": order_id,
+    })
+    return {"status": "granted", "plan": plan}
+
+
 # ==============================================================================
 # 9. MCP SERVER (an assistant reads and prepares mail, with the person's token)
 # ==============================================================================
