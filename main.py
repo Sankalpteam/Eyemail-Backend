@@ -2623,15 +2623,45 @@ async def mcp_preflight(token: str):
     })
 
 
+MCP_BROWSER_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Eyemail connector</title>
+<style>body{margin:0;background:#eef1f4;color:#101a2b;font:15px/1.6 system-ui,sans-serif}
+.w{max-width:520px;margin:60px auto;padding:0 20px}h1{font-size:20px;margin:0 0 10px}
+p{color:#4a5a6a;margin:0 0 12px}a{color:#1857b8}</style></head><body><div class="w">
+<h1>This is a connector address</h1>
+<p>It is meant to be pasted into an assistant, not opened in a browser. Open Eyemail, then
+Settings, then Connections, and copy the address from there into the app.</p>
+<p>If you were looking for the mailbox, it is at <a href="https://eyemail.indoworkspace.in/app.html">eyemail.in</a>.</p>
+</div></body></html>"""
+
+
+def _wants_a_page(request: Request) -> bool:
+    """A browser asks for HTML; a connector asks for JSON. They get different answers."""
+    accept = (request.headers.get("accept") or "").lower()
+    return "text/html" in accept and "application/json" not in accept
+
+
+@app.get("/mcp")
+async def mcp_root(request: Request):
+    """Opening the base address in a browser used to answer a bare error."""
+    if _wants_a_page(request):
+        return Response(content=MCP_BROWSER_PAGE, media_type="text/html")
+    return JSONResponse(status_code=405, content={"error": "Use POST with a connector address."})
+
+
 @app.get("/mcp/{token}")
-async def mcp_probe(token: str):
+async def mcp_probe(token: str, request: Request):
     """No server initiated stream here, and saying so is what the protocol expects.
 
     It used to answer with JSON. A client that opens this to listen then received a body
     that is not a stream, and the connection went nowhere. 405 is the honest answer, and
-    the header tells the client what it may do instead.
+    the header tells the client what it may do instead. A browser gets a page instead,
+    because a person who pastes the address there should not see a bare error.
     """
-    uid = _mcp_uid_for(token)
+    if _wants_a_page(request):
+        return Response(content=MCP_BROWSER_PAGE, media_type="text/html")
+
+    uid = _mcp_uid_for(token) or _oauth_uid_for(token)
     if not uid:
         return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
     return Response(status_code=405, headers={"Allow": "POST"})
