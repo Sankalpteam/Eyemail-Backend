@@ -670,6 +670,7 @@ def get_user_profile(user=Depends(verify_firebase_user)):
     # A mailbox made before the limit was stored has no limit field, and the site then
     # showed "0 GB" and a meter that looked broken. Answer with the numbers always.
     used, limit, _full = storage_state(profile)
+    used += _draft_bytes(uid)
     profile = dict(profile)
     profile["storageUsedBytes"] = used
     profile["storageLimitBytes"] = limit
@@ -2024,9 +2025,30 @@ def _mcp_folder_counts(uid: str):
     return counts
 
 
+def _draft_bytes(uid: str, page: int = 200) -> int:
+    """The space the drafts take.
+
+    Drafts are written by the browser straight to the database, so the running total never
+    saw them and a mailbox full of drafts read lighter than it was. This adds them back, and
+    it is bounded to a page so it cannot become expensive.
+    """
+    total = 0
+    try:
+        coll = fs_db.collection("users").document(uid).collection("emails")
+        for doc in coll.where("folder", "==", "drafts").limit(page).stream():
+            data = doc.to_dict() or {}
+            total += len(str(data.get("body") or "").encode())
+            total += len(str(data.get("subject") or "").encode()) + 256
+    except Exception as exc:
+        print(f"[storage] drafts not counted for {uid}: {exc}", flush=True)
+    return total
+
+
 def _mcp_storage(uid: str):
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
-    return storage_state(profile)
+    used, limit, full = storage_state(profile)
+    used += _draft_bytes(uid)
+    return used, limit, used >= limit
 
 
 def _clean_outgoing(body: str) -> str:
