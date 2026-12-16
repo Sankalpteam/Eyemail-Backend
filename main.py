@@ -2094,11 +2094,38 @@ def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(
     return back(code=code, state=payload.state)
 
 
+async def _oauth_payload(request: Request) -> dict:
+    """OAuth asks in a form, not in JSON.
+
+    A token request is sent as application/x-www-form-urlencoded by every client that follows
+    the specification. Taking only JSON is why the exchange failed after Allow, and the app
+    reported that as "account linking is required".
+    """
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        try:
+            body = await request.json()
+            return body if isinstance(body, dict) else {}
+        except Exception:
+            return {}
+    try:
+        form = await request.form()
+        return {k: v for k, v in form.items()}
+    except Exception:
+        return {}
+
+
 @app.post("/mcp/oauth/token")
-def oauth_token(payload: OAuthTokenRequest):
+async def oauth_token(request: Request):
+    raw = await _oauth_payload(request)
+    payload = OAuthTokenRequest(**{
+        k: raw.get(k) for k in (
+            "grant_type", "code", "client_id", "redirect_uri", "code_verifier", "refresh_token"
+        ) if raw.get(k) is not None
+    })
     if payload.grant_type == "refresh_token":
         entry = rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(payload.refresh_token)}").get()
-        if not isinstance(entry, dict) or mcp_oauth.is_expired(entry.get("refreshExpiresAt")):
+        if not isinstance(entry, dict) or not entry.get("isRefresh") or mcp_oauth.is_expired(entry.get("expiresAt")):
             raise HTTPException(status_code=400, detail="That refresh token is not valid any more.")
         return _oauth_issue(entry["uid"], entry.get("clientId", ""))
 
@@ -2125,7 +2152,15 @@ def _oauth_issue(uid: str, client_id: str):
         "uid": uid,
         "clientId": client_id,
         "expiresAt": mcp_oauth.token_expiry(),
-        "refreshExpiresAt": mcp_oauth.token_expiry() + mcp_oauth.TOKEN_LIFE_SECONDS,
+        "createdAt": now_iso,
+    })
+    # The refresh token is a token of its own, so it is looked up the same way. Without this
+    # the quiet renewal answered "not valid", which is a sign in that never lasts.
+    rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(refresh)}").set({
+        "uid": uid,
+        "clientId": client_id,
+        "isRefresh": True,
+        "expiresAt": mcp_oauth.token_expiry() + mcp_oauth.TOKEN_LIFE_SECONDS,
         "createdAt": now_iso,
     })
     return {
@@ -2138,8 +2173,11 @@ def _oauth_issue(uid: str, client_id: str):
 
 
 @app.post("/mcp/oauth/revoke")
-def oauth_revoke(payload: OAuthRevokeRequest):
-    rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(payload.token)}").delete()
+async def oauth_revoke(request: Request):
+    raw = await _oauth_payload(request)
+    token = str(raw.get("token") or "")
+    if token:
+        rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(token)}").delete()
     return {"status": "revoked"}
 
 
