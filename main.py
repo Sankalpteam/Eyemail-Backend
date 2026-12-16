@@ -2130,6 +2130,12 @@ async def _oauth_payload(request: Request) -> dict:
         raw_bytes = b""
     text = raw_bytes.decode("utf-8", "replace").strip()
 
+    # Some clients put the parameters in the address line instead of the body, and an empty
+    # body with everything in the query looked exactly like an empty request to us.
+    query = dict(request.query_params)
+    if query and not text:
+        return query
+
     if text.startswith("{"):
         try:
             body = _json.loads(text)
@@ -2159,7 +2165,8 @@ async def oauth_token(request: Request):
         str(raw.get("client_id") or ""),
         "token",
         True,
-        f"ctype={(request.headers.get('content-type') or '')[:40]} keys={','.join(sorted(raw.keys()))[:60]}",
+        ("ctype=" + (request.headers.get("content-type") or "")[:30]
+         + " keys=" + ",".join(sorted(raw.keys()))[:70]),
     )
     payload = OAuthTokenRequest(**{
         k: raw.get(k) for k in (
