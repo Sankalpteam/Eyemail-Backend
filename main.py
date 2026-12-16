@@ -1972,16 +1972,22 @@ ALLOW_PAGE_URL = os.environ.get(
 
 
 def _oauth_note(client_id: str, step: str, ok: bool, detail: str = ""):
-    """Keep the last step of each app's sign in, so a failure can be read, not guessed."""
-    if not client_id:
-        return
+    """Every step of every sign in, in one list, so a failure can be read and not guessed.
+
+    A platform registers a fresh client each time, so a record kept only per client cannot be
+    found afterwards. This keeps the last forty steps in one place.
+    """
+    entry = {
+        "client": str(client_id)[:40],
+        "step": step,
+        "ok": bool(ok),
+        "detail": str(detail)[:120],
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
     try:
-        rtdb.reference(f"mcp_oauth_log/{client_id}").update({
-            "step": step,
-            "ok": bool(ok),
-            "detail": str(detail)[:120],
-            "at": datetime.now(timezone.utc).isoformat(),
-        })
+        rtdb.reference("mcp_oauth_log/_recent").push(entry)
+        if client_id:
+            rtdb.reference(f"mcp_oauth_log/by_client/{client_id}").update(entry)
     except Exception:
         pass
 
@@ -2106,6 +2112,7 @@ def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(
         "expiresAt": mcp_oauth.code_expiry(),
     })
     _mcp_note_app(uid, client.get("clientName") or "An app")
+    _oauth_note(payload.client_id, "allow", True, "code made")
     return back(code=code, state=payload.state)
 
 
@@ -2190,6 +2197,15 @@ def _oauth_issue(uid: str, client_id: str):
         "refresh_token": refresh,
         "scope": mcp_oauth.SCOPE,
     }
+
+
+@app.get("/mcp/oauth/last")
+def oauth_last_all():
+    """The last forty steps of every sign in, newest first."""
+    raw = rtdb.reference("mcp_oauth_log/_recent").get() or {}
+    rows = [v for v in raw.values() if isinstance(v, dict)] if isinstance(raw, dict) else []
+    rows.sort(key=lambda r: r.get("at", ""), reverse=True)
+    return {"steps": rows[:40]}
 
 
 @app.get("/mcp/oauth/last/{client_id}")
