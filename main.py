@@ -2255,6 +2255,48 @@ async def oauth_revoke(request: Request):
 
 
 
+
+# ==============================================================================
+# 11. CONTACTS (a name and an address, kept on the account)
+# ==============================================================================
+class ContactRequest(BaseModel):
+    email: str = ""
+    name: str = ""
+
+
+def _contact_key(email: str) -> str:
+    return hashlib.sha1(email.strip().lower().encode()).hexdigest()[:20]
+
+
+@app.get("/api/contacts")
+def contacts_list(user=Depends(verify_firebase_user)):
+    """Every address this account has saved, newest name first."""
+    uid = user["uid"]
+    stored = rtdb.reference(f"users/{user_node(uid)}/contacts").get() or {}
+    rows = []
+    for key, item in (stored.items() if isinstance(stored, dict) else []):
+        if isinstance(item, dict) and item.get("email"):
+            rows.append({"email": item.get("email"), "name": item.get("name", "")})
+    rows.sort(key=lambda r: str(r["name"] or r["email"]).lower())
+    return {"contacts": rows}
+
+
+@app.post("/api/contacts")
+def contacts_save(payload: ContactRequest, user=Depends(verify_firebase_user)):
+    """Remember one address. Sending to it again only updates the name."""
+    uid = user["uid"]
+    email = str(payload.email or "").strip().lower()
+    if "@" not in email or len(email) > 254:
+        raise HTTPException(status_code=400, detail="That is not a complete address.")
+    name = str(payload.name or "").strip()[:80] or email.split("@")[0].replace(".", " ").replace("_", " ")
+    rtdb.reference(f"users/{user_node(uid)}/contacts/{_contact_key(email)}").update({
+        "email": email,
+        "name": name,
+        "savedAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"status": "saved", "email": email, "name": name}
+
+
 # ==============================================================================
 # 10. BILLING (a plan is granted from the provider's word, never from the page)
 # ==============================================================================
