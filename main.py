@@ -128,6 +128,9 @@ class SendEmailRequest(BaseModel):
     body: str
     cc: List[EmailStr] = Field(default_factory=list)
     bcc: List[EmailStr] = Field(default_factory=list)
+    # Optional. When given it must be an address this account owns, or the mail leaves
+    # as the main address instead. Never trusted as typed.
+    fromAddress: str = ""
 
 
 class DeleteMessagesRequest(BaseModel):
@@ -1488,10 +1491,16 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
     sender_email = user_data.get("email", "").lower()
     sender_name = user_data.get("name", sender_email.split("@")[0])
 
+    # The address the person chose, if they own it. This is the only place that decides.
+    chosen = (payload.fromAddress or "").strip().lower()
+    if chosen and _address_index_get(chosen) == uid:
+        sender_email = chosen
+        sender_name = sender_name or chosen.split("@")[0]
+
     # A verified domain is the person's own name on their mail. Until one is verified the
     # address stays on eyemail.in, which is what actually works today.
     domains = user_data.get("domains") or {}
-    if isinstance(domains, dict):
+    if isinstance(domains, dict) and not chosen:
         for _key, dom in domains.items():
             if not isinstance(dom, dict) or not dom.get("verified"):
                 continue
