@@ -100,6 +100,8 @@ class RegisterMailboxRequest(BaseModel):
     # signup from the current app or site always carries it.
     terms_version: str | None = None
     terms_accepted_at: str | None = None
+    # "personal" or "business". It decides whether a plan and a domain exist at all.
+    account_type: str = "personal"
 
 
 class VerifyLoginOtpRequest(BaseModel):
@@ -582,14 +584,20 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
     # Only what the mail product needs. The address is the uid, so it is stored
     # once as email; the local part is derived, never copied. Nothing about a
     # person's identity beyond this belongs here.
+    kind = (payload.account_type or "personal").strip().lower()
+    if kind not in ("personal", "business"):
+        kind = "personal"
+
     profile_data = {
         "name": clean_name,
         "email": eyemail_address,
+        "accountType": kind,
         "recoveryEmail": recovery_email,
         "recoveryVerified": True,
-        "plan": "free",
+        # A business mailbox is never on the free plan: it waits for the plan it chose.
+        "plan": "pending" if kind == "business" else "free",
         "storageUsedBytes": 512,
-        "storageLimitBytes": plan_storage_bytes("free"),
+        "storageLimitBytes": plan_storage_bytes("basic" if kind == "business" else "free"),
         "createdAt": now_iso,
     }
 
