@@ -994,6 +994,43 @@ def sign_out_all(user=Depends(verify_firebase_user)):
     return {"status": "signed_out_all"}
 
 
+
+def _release_account_extras(uid: str):
+    """Everything that pointed at this account, removed with it.
+
+    A connector token is a live key. Left behind, it keeps answering for an account that no
+    longer exists, which is worse than a dead one. A domain claim is a lock: left behind, the
+    domain can never be added again, by anyone.
+    """
+    released = {"tokens": 0, "domains": 0}
+
+    # Connector tokens, found by the account they belong to.
+    try:
+        tokens = rtdb.reference("mcp_tokens").get() or {}
+        if isinstance(tokens, dict):
+            for key, entry in list(tokens.items()):
+                if isinstance(entry, dict) and str(entry.get("uid") or "") == uid:
+                    rtdb.reference(f"mcp_tokens/{key}").delete()
+                    released["tokens"] += 1
+    except Exception as error:
+        print(f"[account] token release failed uid={uid} {error}", flush=True)
+
+    # Domains this person claimed, from the copy inside their own node.
+    try:
+        mine = rtdb.reference(f"users/{user_node(uid)}/domains").get() or {}
+        if isinstance(mine, dict):
+            for safe_dom, record in list(mine.items()):
+                shared = rtdb.reference(f"domains/{safe_dom}").get()
+                owner = (shared or {}).get("ownerUid") if isinstance(shared, dict) else None
+                if owner in (None, uid):
+                    rtdb.reference(f"domains/{safe_dom}").delete()
+                    released["domains"] += 1
+    except Exception as error:
+        print(f"[account] domain release failed uid={uid} {error}", flush=True)
+
+    return released
+
+
 @app.post("/api/auth/delete-account")
 def delete_account(user=Depends(verify_firebase_user)):
     """Remove the mailbox, its mail, its address and the login. Not reversible."""
@@ -1021,6 +1058,8 @@ def delete_account(user=Depends(verify_firebase_user)):
     except Exception:
         raise HTTPException(status_code=500, detail="The login could not be removed.")
 
+    released = _release_account_extras(uid)
+
     if username:
         rtdb.reference(f"usernames/{rtdb_safe_key(username)}").delete()
     rtdb.reference(f"users/{user_node(uid)}").delete()
@@ -1032,7 +1071,12 @@ def delete_account(user=Depends(verify_firebase_user)):
         except Exception:
             pass
 
-    return {"status": "deleted", "messages": deleted}
+    return {
+        "status": "deleted",
+        "messages": deleted,
+        "tokensReleased": released["tokens"],
+        "domainsReleased": released["domains"],
+    }
 
 
 # ==============================================================================
@@ -1115,6 +1159,33 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
     dom_ref.set({"ownerUid": uid})
 
     return {"status": "added", "domainInfo": domain_record}
+
+
+class RemoveDomainRequest(BaseModel):
+    domain: str = ""
+
+
+@app.post("/api/domains/remove")
+def remove_business_domain(payload: RemoveDomainRequest, user=Depends(verify_firebase_user)):
+    """Give a domain back, so it can be added again by anyone.
+
+    Both records go: the copy inside the account, and the one line at the top that says who
+    owns it. A domain left half removed is worse than one never added.
+    """
+    uid = user["uid"]
+    domain = payload.domain.strip().lower()
+    if not domain:
+        raise HTTPException(status_code=400, detail="Which domain?")
+    safe_dom = rtdb_safe_key(domain)
+
+    shared = rtdb.reference(f"domains/{safe_dom}").get()
+    owner = (shared or {}).get("ownerUid") if isinstance(shared, dict) else None
+    if owner and owner != uid:
+        raise HTTPException(status_code=403, detail="This domain belongs to another account.")
+
+    rtdb.reference(f"users/{user_node(uid)}/domains/{safe_dom}").delete()
+    rtdb.reference(f"domains/{safe_dom}").delete()
+    return {"status": "removed", "domain": domain}
 
 
 class DomainCheckRequest(BaseModel):
