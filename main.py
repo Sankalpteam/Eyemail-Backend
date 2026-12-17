@@ -2227,24 +2227,6 @@ def _oauth_issue(uid: str, client_id: str):
     }
 
 
-@app.get("/mcp/oauth/last")
-def oauth_last_all():
-    """The last forty steps of every sign in, newest first."""
-    raw = rtdb.reference("mcp_oauth_log/_recent").get() or {}
-    rows = [v for v in raw.values() if isinstance(v, dict)] if isinstance(raw, dict) else []
-    rows.sort(key=lambda r: r.get("at", ""), reverse=True)
-    return {"steps": rows[:40]}
-
-
-@app.get("/mcp/oauth/last/{client_id}")
-def oauth_last(client_id: str):
-    """What the last step of this app's sign in was, for when a platform says it failed."""
-    entry = rtdb.reference(f"mcp_oauth_log/{client_id}").get()
-    if not isinstance(entry, dict):
-        return {"seen": False}
-    return {"seen": True, **entry}
-
-
 @app.post("/mcp/oauth/revoke")
 async def oauth_revoke(request: Request):
     raw = await _oauth_payload(request)
