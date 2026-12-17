@@ -1211,15 +1211,38 @@ def list_domains(user=Depends(verify_firebase_user)):
     stored = rtdb.reference(f"users/{user_node(uid)}/domains").get() or {}
     rows = []
     if isinstance(stored, dict):
-        for item in stored.values():
-            if isinstance(item, dict) and item.get("domain"):
-                rows.append({
-                    "domain": item["domain"],
-                    "verified": bool(item.get("verified")),
-                    "createdAt": item.get("createdAt", ""),
-                    "checkedAt": item.get("checkedAt", ""),
-                    "dnsRecords": item.get("dnsRecords", []),
-                })
+        for key, item in list(stored.items()):
+            if not isinstance(item, dict) or not item.get("domain"):
+                continue
+            # A domain added before the switch still carries the old road's records. They are
+            # made again for the road in use, so nobody is shown records that cannot work.
+            if str(item.get("provider", "")) != ses.provider() and ses.provider() == "ses":
+                try:
+                    fresh = ses.create_identity(item["domain"])
+                    fresh.append({
+                        "type": "TXT",
+                        "host": "@",
+                        "value": next(
+                            (r["value"] for r in item.get("dnsRecords", [])
+                             if str(r.get("value", "")).startswith("eyemail-verify=")),
+                            "",
+                        ),
+                        "status": "pending",
+                    })
+                    item["dnsRecords"] = [r for r in fresh if r.get("value")]
+                    item["provider"] = "ses"
+                    item["verified"] = False
+                    rtdb.reference(f"users/{user_node(uid)}/domains/{key}").set(item)
+                except Exception as error:
+                    print(f"[domains] refresh failed domain={item.get('domain')} {error}", flush=True)
+            rows.append({
+                "domain": item["domain"],
+                "verified": bool(item.get("verified")),
+                "provider": str(item.get("provider", "")),
+                "createdAt": item.get("createdAt", ""),
+                "checkedAt": item.get("checkedAt", ""),
+                "dnsRecords": item.get("dnsRecords", []),
+            })
     rows.sort(key=lambda r: r["domain"])
     return {"domains": rows, "provider": ses.provider()}
 
