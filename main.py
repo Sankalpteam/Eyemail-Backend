@@ -566,6 +566,15 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
         print(f"[signup] claim failed for {eyemail_address}: {exc}", flush=True)
         raise HTTPException(status_code=503, detail="Could not reserve that address just now. Try again.")
 
+    # The one place receiving looks: address to account.
+    _address_index_set(eyemail_address, uid, kind="mailbox", domain=DOMAIN_NAME)
+    rtdb.reference(f"users/{user_node(uid)}/addresses/{_safe_address(eyemail_address)}").set({
+        "address": eyemail_address,
+        "kind": "mailbox",
+        "domain": DOMAIN_NAME,
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+
     # Save user profile & quota in Realtime Database
     # Only what the mail product needs. The address is the uid, so it is stored
     # once as email; the local part is derived, never copied. Nothing about a
@@ -1069,6 +1078,7 @@ def delete_account(user=Depends(verify_firebase_user)):
         raise HTTPException(status_code=500, detail="The login could not be removed.")
 
     released = _release_account_extras(uid)
+    addresses_released = _address_index_release(uid)
 
     if username:
         rtdb.reference(f"usernames/{rtdb_safe_key(username)}").delete()
@@ -1086,6 +1096,7 @@ def delete_account(user=Depends(verify_firebase_user)):
         "messages": deleted,
         "tokensReleased": released["tokens"],
         "domainsReleased": released["domains"],
+        "addressesReleased": addresses_released,
     }
 
 
@@ -1335,6 +1346,131 @@ def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_fireb
         )
         if verified else "",
     }
+
+
+# ==============================================================================
+# 1b. ADDRESSES (every address that belongs to an account, in one place)
+# ==============================================================================
+class AddressRequest(BaseModel):
+    address: str = ""
+
+
+def _safe_address(address: str) -> str:
+    """One key per address, with the dot written the way the database allows."""
+    return rtdb_safe_key(address)
+
+
+def _address_index_set(address: str, uid: str, kind: str = "mailbox", domain: str = ""):
+    address = (address or "").strip().lower()
+    if "@" not in address:
+        return
+    rtdb.reference(f"addresses/{_safe_address(address)}").set({
+        "address": address,
+        "uid": uid,
+        "kind": kind,
+        "domain": domain or address.split("@")[-1],
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def _address_index_get(address: str):
+    """The account an address belongs to, or None. This is what receiving reads."""
+    entry = rtdb.reference(f"addresses/{_safe_address(address)}").get()
+    if isinstance(entry, dict) and entry.get("uid"):
+        return str(entry["uid"])
+    return None
+
+
+def _address_index_release(uid: str) -> int:
+    """Give every address of this account back, so the names can be used again."""
+    released = 0
+    try:
+        mine = rtdb.reference(f"users/{user_node(uid)}/addresses").get() or {}
+        if isinstance(mine, dict):
+            for _key, item in list(mine.items()):
+                address = str((item or {}).get("address") or "")
+                if address and _address_index_get(address) == uid:
+                    rtdb.reference(f"addresses/{_safe_address(address)}").delete()
+                    released += 1
+    except Exception as error:
+        print(f"[addresses] release failed uid={uid} {error}", flush=True)
+    return released
+
+
+@app.get("/api/addresses")
+def list_addresses(user=Depends(verify_firebase_user)):
+    """Every address this account can send as and receive on."""
+    uid = user["uid"]
+    stored = rtdb.reference(f"users/{user_node(uid)}/addresses").get() or {}
+    rows = []
+    if isinstance(stored, dict):
+        for item in stored.values():
+            if isinstance(item, dict) and item.get("address"):
+                rows.append({
+                    "address": item["address"],
+                    "kind": item.get("kind", "mailbox"),
+                    "domain": item.get("domain", ""),
+                })
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    main_address = str(profile.get("email") or "").lower()
+    if main_address and not any(r["address"] == main_address for r in rows):
+        rows.insert(0, {"address": main_address, "kind": "mailbox", "domain": DOMAIN_NAME})
+    rows.sort(key=lambda r: (r["kind"] != "mailbox", r["address"]))
+    return {"addresses": rows}
+
+
+@app.post("/api/addresses/add")
+def add_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
+    """An address on a domain this account has verified, or an alias on our own domain."""
+    uid = user["uid"]
+    address = payload.address.strip().lower()
+    if not re.match(r"^[a-z0-9._+-]{1,64}@[a-z0-9.-]+\.[a-z]{2,}$", address):
+        raise HTTPException(status_code=400, detail="That is not a complete address.")
+    _local, _, domain = address.partition("@")
+
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    own_domain = domain == DOMAIN_NAME
+    verified = False
+    if not own_domain:
+        record = rtdb.reference(f"users/{user_node(uid)}/domains/{rtdb_safe_key(domain)}").get()
+        verified = bool(isinstance(record, dict) and record.get("verified"))
+
+    if not own_domain and not verified:
+        raise HTTPException(
+            status_code=400,
+            detail="Add and verify that domain first, then an address on it.",
+        )
+
+    existing = _address_index_get(address)
+    if existing and existing != uid:
+        raise HTTPException(status_code=409, detail="That address is already taken.")
+
+    main_address = str(profile.get("email") or "").lower()
+    kind = "mailbox" if address == main_address else "alias"
+
+    _address_index_set(address, uid, kind=kind, domain=domain)
+    rtdb.reference(f"users/{user_node(uid)}/addresses/{_safe_address(address)}").set({
+        "address": address,
+        "kind": kind,
+        "domain": domain,
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"status": "added", "address": address, "kind": kind}
+
+
+@app.post("/api/addresses/remove")
+def remove_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
+    """Give one address back. The main address cannot be removed, only the account."""
+    uid = user["uid"]
+    address = payload.address.strip().lower()
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    if address == str(profile.get("email") or "").lower():
+        raise HTTPException(status_code=400, detail="That is the address you sign in with.")
+    if _address_index_get(address) != uid:
+        raise HTTPException(status_code=404, detail="That address is not on this account.")
+    rtdb.reference(f"addresses/{_safe_address(address)}").delete()
+    rtdb.reference(f"users/{user_node(uid)}/addresses/{_safe_address(address)}").delete()
+    return {"status": "removed", "address": address}
 
 
 # ==============================================================================
@@ -1674,11 +1810,13 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         body += "\n\n[This mail was longer than the mailbox accepts. The rest was not stored.]"
         truncated = True
 
-    if not to_email or not to_email.endswith(f"@{DOMAIN_NAME}"):
+    indexed_uid = _address_index_get(to_email) if to_email else None
+
+    if not to_email or (not indexed_uid and not to_email.endswith(f"@{DOMAIN_NAME}")):
         raise HTTPException(status_code=400, detail="Invalid recipient domain")
 
     target_username = rtdb_safe_key(to_email.split("@")[0])
-    target_uid = resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+    target_uid = indexed_uid or resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
 
     if not target_uid:
         raise HTTPException(status_code=404, detail=f"Mailbox {to_email} does not exist")
