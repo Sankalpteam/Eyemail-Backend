@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from pydantic import BaseModel, EmailStr, Field
 import requests
+from mail import ses
 import firebase_admin
 try:  # the messaging module is what FCM needs; absent, push simply stays off
     from firebase_admin import messaging
@@ -305,6 +306,13 @@ def resolve_uid(value) -> str:
 
 def send_via_brevo(sender_name: str, sender_email: str, to_email: str, subject: str, body: str,
                    cc: List[str] | None = None, bcc: List[str] | None = None):
+    """The one door every mail goes through.
+
+    Amazon carries it when the keys are on the server, Brevo until then. Callers never
+    choose, so the switch is a setting and not a code change.
+    """
+    if ses.provider() == "ses":
+        return ses.send(sender_name, sender_email, to_email, subject, body, cc, bcc)
     if not BREVO_API_KEY:
         raise HTTPException(status_code=500, detail="BREVO_API_KEY is not configured on server.")
     brevo_payload = {
@@ -1024,6 +1032,8 @@ def _release_account_extras(uid: str):
                 owner = (shared or {}).get("ownerUid") if isinstance(shared, dict) else None
                 if owner in (None, uid):
                     rtdb.reference(f"domains/{safe_dom}").delete()
+                    if ses.configured():
+                        ses.delete_identity(str((record or {}).get("domain") or safe_dom))
                     released["domains"] += 1
     except Exception as error:
         print(f"[account] domain release failed uid={uid} {error}", flush=True)
@@ -1142,16 +1152,31 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
     verify_token = f"eyemail-verify={secrets.token_hex(8)}"
     now_iso = datetime.now(timezone.utc).isoformat()
 
+    if ses.provider() == "ses":
+        # Amazon makes the domain an identity, and answers with the records the owner adds.
+        try:
+            dns_records = ses.create_identity(domain)
+        except Exception as error:
+            print(f"[domains] amazon identity failed domain={domain} {error}", flush=True)
+            raise HTTPException(
+                status_code=502,
+                detail="Amazon could not take this domain just now. Try again in a minute.",
+            )
+        dns_records.append({"type": "TXT", "host": "@", "value": verify_token, "status": "pending"})
+    else:
+        dns_records = [
+            {"type": "TXT", "host": "@", "value": verify_token, "status": "pending"},
+            {"type": "MX", "host": "@", "value": "route1.mx.cloudflare.net", "priority": 10, "status": "pending"},
+            {"type": "TXT", "host": "@", "value": "v=spf1 include:spf.brevo.com ~all", "status": "pending"},
+        ]
+
     domain_record = {
         "domain": domain,
         "ownerUid": uid,
         "verified": False,
         "createdAt": now_iso,
-        "dnsRecords": [
-            {"type": "TXT", "host": "@", "value": verify_token, "status": "pending"},
-            {"type": "MX", "host": "@", "value": "route1.mx.cloudflare.net", "priority": 10, "status": "pending"},
-            {"type": "TXT", "host": "@", "value": "v=spf1 include:spf.brevo.com ~all", "status": "pending"}
-        ]
+        "provider": ses.provider(),
+        "dnsRecords": dns_records,
     }
     # The record itself lives inside the person's own node, one place.
     rtdb.reference(f"users/{user_node(uid)}/domains/{safe_dom}").set(domain_record)
@@ -1185,6 +1210,8 @@ def remove_business_domain(payload: RemoveDomainRequest, user=Depends(verify_fir
 
     rtdb.reference(f"users/{user_node(uid)}/domains/{safe_dom}").delete()
     rtdb.reference(f"domains/{safe_dom}").delete()
+    if ses.configured():
+        ses.delete_identity(domain)
     return {"status": "removed", "domain": domain}
 
 
@@ -1239,9 +1266,31 @@ def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_fireb
     mxs = dns_lookup("MX", domain)
     spfs = [t for t in txts if t.lower().startswith("v=spf1")]
 
+    on_amazon = ses.provider() == "ses"
+
     token_ok = bool(wanted_token) and any(wanted_token in t for t in txts)
-    mx_ok = any(m.endswith("cloudflare.net") or m.endswith("mx.cloudflare.net") for m in mxs)
-    spf_ok = any("brevo" in t.lower() for t in spfs)
+    if on_amazon:
+        mx_ok = any("inbound-smtp." in m and "amazonaws.com" in m for m in mxs)
+        spf_ok = any("amazonses.com" in t.lower() for t in spfs)
+    else:
+        mx_ok = any(m.endswith("cloudflare.net") or m.endswith("mx.cloudflare.net") for m in mxs)
+        spf_ok = any("brevo" in t.lower() for t in spfs)
+
+    # The three CNAME records are what Amazon actually needs before it will send as the domain.
+    cnames = []
+    for item in record.get("dnsRecords", []):
+        if item.get("type") == "CNAME":
+            cnames.extend(dns_lookup("CNAME", str(item.get("host", ""))))
+    dkim_hosts = [
+        item.get("host", "")
+        for item in record.get("dnsRecords", [])
+        if item.get("type") == "CNAME"
+    ]
+    dkim_ok = True
+    if on_amazon and dkim_hosts:
+        dkim_ok = all(
+            any(c.startswith(host.split(".")[0]) for c in cnames) for host in dkim_hosts
+        )
 
     for item in record.get("dnsRecords", []):
         if item.get("type") == "TXT" and str(item.get("value", "")).startswith("eyemail-verify="):
@@ -1250,8 +1299,11 @@ def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_fireb
             item["status"] = "found" if mx_ok else "pending"
         elif item.get("type") == "TXT" and "spf1" in str(item.get("value", "")).lower():
             item["status"] = "found" if spf_ok else "pending"
+        elif item.get("type") == "CNAME":
+            own = dns_lookup("CNAME", str(item.get("host", "")))
+            item["status"] = "found" if own else "pending"
 
-    verified = token_ok and mx_ok and spf_ok
+    verified = token_ok and mx_ok and spf_ok and dkim_ok
     record["verified"] = verified
     record["checkedAt"] = datetime.now(timezone.utc).isoformat()
     if verified:
@@ -1265,6 +1317,8 @@ def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_fireb
         missing.append("the MX record")
     if not spf_ok:
         missing.append("the SPF record")
+    if not dkim_ok:
+        missing.append("the three DKIM records")
 
     return {
         "domain": domain,
@@ -1272,8 +1326,13 @@ def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_fireb
         "missing": missing,
         "dnsRecords": record.get("dnsRecords", []),
         # Said plainly, because it is the one step this server cannot do for them.
-        "note": ("Records found. Add this domain in Brevo and authenticate it there, "
-                 "or mail will still leave as eyemail.in.")
+        # Said plainly, and only about the road that is actually carrying mail.
+        "note": (
+            "Records found. This domain now sends and receives on its own."
+            if on_amazon
+            else "Records found. Add this domain in Brevo and authenticate it there, "
+                 "or mail will still leave as eyemail.in."
+        )
         if verified else "",
     }
 
