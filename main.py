@@ -1200,6 +1200,30 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
     return {"status": "added", "domainInfo": domain_record}
 
 
+@app.get("/api/domains")
+def list_domains(user=Depends(verify_firebase_user)):
+    """Every domain this account has added, with its records and its state.
+
+    Without this the screen opened empty every time, so a domain added yesterday looked
+    as if it had never been added.
+    """
+    uid = user["uid"]
+    stored = rtdb.reference(f"users/{user_node(uid)}/domains").get() or {}
+    rows = []
+    if isinstance(stored, dict):
+        for item in stored.values():
+            if isinstance(item, dict) and item.get("domain"):
+                rows.append({
+                    "domain": item["domain"],
+                    "verified": bool(item.get("verified")),
+                    "createdAt": item.get("createdAt", ""),
+                    "checkedAt": item.get("checkedAt", ""),
+                    "dnsRecords": item.get("dnsRecords", []),
+                })
+    rows.sort(key=lambda r: r["domain"])
+    return {"domains": rows, "provider": ses.provider()}
+
+
 class RemoveDomainRequest(BaseModel):
     domain: str = ""
 
