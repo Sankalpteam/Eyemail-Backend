@@ -892,7 +892,7 @@ def public_signup(payload: PublicSignupRequest):
 def send_signup_otp(payload: SignupOtpRequest, user=Depends(verify_firebase_user)):
     uid = user["uid"]
 
-    if rtdb.reference(f"users/{user_node(uid)}").get():
+    if read_profile(uid):
         raise HTTPException(status_code=409, detail="This account is already registered. Please sign in.")
 
     recovery_email = payload.recovery_email.strip().lower()
@@ -971,7 +971,7 @@ def verify_signup_otp(payload: VerifySignupOtpRequest, user=Depends(verify_fireb
 @app.post("/api/auth/send-login-otp")
 def send_login_otp(user=Depends(verify_firebase_user)):
     uid = user["uid"]
-    profile = rtdb.reference(f"users/{user_node(uid)}").get()
+    profile = read_profile(uid)
     if not profile:
         raise HTTPException(status_code=404, detail="User profile not found.")
 
@@ -1043,7 +1043,7 @@ def verify_login_otp(payload: VerifyLoginOtpRequest, user=Depends(verify_firebas
 def send_recovery_otp(payload: RecoveryEmailRequest, user=Depends(verify_firebase_user)):
     """Mail a code to the new recovery address before we believe it."""
     uid = user["uid"]
-    profile = rtdb.reference(f"users/{user_node(uid)}").get()
+    profile = read_profile(uid)
     if not profile:
         raise HTTPException(status_code=404, detail="Mailbox not found.")
 
@@ -1164,7 +1164,7 @@ def _release_account_extras(uid: str):
 def delete_account(user=Depends(verify_firebase_user)):
     """Remove the mailbox, its mail, its address and the login. Not reversible."""
     uid = user["uid"]
-    profile = rtdb.reference(f"users/{user_node(uid)}").get()
+    profile = read_profile(uid)
     if not profile:
         raise HTTPException(status_code=404, detail="Mailbox not found.")
 
@@ -1233,7 +1233,7 @@ def forgot_password(payload: ForgotPasswordRequest):
 
     take_slot(usage_path(uid, "limits/forgot"), max_count=3, window_seconds=3600)
 
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     recovery_email = (profile.get("recoveryEmail") or "").strip().lower()
 
     if not recovery_email or "@" not in recovery_email:
@@ -1278,7 +1278,7 @@ def _org_ref(domain: str, tail: str = ""):
 
 def _org_for_uid(uid: str) -> dict:
     """The org this account belongs to, or an empty dict for a personal mailbox."""
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     if str(profile.get("accountType") or "personal").lower() != "business":
         return {}
     domain = str(profile.get("orgDomain") or "")
@@ -1345,7 +1345,7 @@ def _org_add_used(domain: str, address: str, size_bytes: int) -> None:
 @app.post("/api/domains/add")
 def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_firebase_user)):
     uid = user["uid"]
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     if str(profile.get("accountType") or "personal").lower() != "business":
         raise HTTPException(
             status_code=403,
@@ -1579,7 +1579,7 @@ def admin_signup(payload: AdminSignupRequest):
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
 
     uid = f"admin@{domain}"
-    if rtdb.reference(f"users/{user_node(uid)}").get() is not None:
+    if read_profile(uid):
         raise HTTPException(status_code=409, detail="This domain already has a panel account. Sign in instead.")
     try:
         auth.get_user(uid)
@@ -2068,7 +2068,7 @@ def list_addresses(user=Depends(verify_firebase_user)):
                     "kind": item.get("kind", "mailbox"),
                     "domain": item.get("domain", ""),
                 })
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     main_address = str(profile.get("email") or "").lower()
     if main_address and not any(r["address"] == main_address for r in rows):
         rows.insert(0, {"address": main_address, "kind": "mailbox", "domain": DOMAIN_NAME})
@@ -2085,8 +2085,8 @@ def add_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
         raise HTTPException(status_code=400, detail="That is not a complete address.")
     _local, _, domain = address.partition("@")
 
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
-    account_kind = str((rtdb.reference(f"users/{user_node(uid)}").get() or {}).get("accountType") or "personal").lower()
+    profile = read_profile(uid)
+    account_kind = str((read_profile(uid)).get("accountType") or "personal").lower()
     own_domain = domain == DOMAIN_NAME
     if account_kind != "business" and not own_domain:
         raise HTTPException(
@@ -2126,7 +2126,7 @@ def remove_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
     """Give one address back. The main address cannot be removed, only the account."""
     uid = user["uid"]
     address = payload.address.strip().lower()
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     if address == str(profile.get("email") or "").lower():
         raise HTTPException(status_code=400, detail="That is the address you sign in with.")
     if _address_index_get(address) != uid:
@@ -3527,7 +3527,7 @@ def _billing_plan_from_amount(amount: float) -> str:
 @app.get("/api/billing/status")
 def billing_status(user=Depends(verify_firebase_user)):
     uid = user["uid"]
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     last = rtdb.reference(f"users/{user_node(uid)}/billing/last").get() or {}
     return {
         "plan": profile.get("plan", "free"),
@@ -3548,7 +3548,7 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
     if not billing.configured():
         raise HTTPException(status_code=503, detail="Payments are not switched on yet.")
 
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     order_id = f"eym_{plan}_{uid[-6:]}_{int(time.time())}"
     try:
         order = billing.create_order(
@@ -3750,7 +3750,7 @@ def _draft_bytes(uid: str, page: int = 200) -> int:
 
 
 def _mcp_storage(uid: str):
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     used, limit, full = storage_state(profile)
     used += _draft_bytes(uid)
     return used, limit, used >= limit
@@ -3775,7 +3775,7 @@ def _clean_outgoing(body: str) -> str:
 
 def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
     """Send it the way the mailbox would, and keep a copy in Sent."""
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     sender_email = str(profile.get("email", "")).lower()
     sender_name = profile.get("name", sender_email.split("@")[0])
     used, _limit, full = storage_state(profile)
@@ -3804,7 +3804,7 @@ def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
 
 def _mcp_draft(uid: str, to: str, subject: str, body: str):
     """Keep the mail as a draft, and put it in the queue that waits for a person."""
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     now_iso = datetime.now(timezone.utc).isoformat()
     ref = fs_db.collection("users").document(uid).collection("emails").add({
         "from": profile.get("email", ""),
@@ -3834,7 +3834,7 @@ mcp_deps.storage_state = storage_state
 
 
 def _mcp_profile(uid: str):
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     used, limit, _full = storage_state(profile)
     return {
         "name": profile.get("name", ""),
@@ -4055,7 +4055,7 @@ async def mcp_endpoint(request: Request, token: str = ""):
     # Only a real refusal stops the call; an app with no name is simply not listed.
     _mcp_note_app(uid, client_name)
 
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     caller = Caller(uid, profile.get("email", ""), _MCP_READS)
     if batched:
         answers = []
