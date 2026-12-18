@@ -2731,6 +2731,22 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 if not dry:
                     rtdb.reference(f"mcp_oauth_log/by_client/{client_id}").delete()
 
+    # A personal profile keeps no kind and no plan any more. Old ones are trimmed here, so
+    # nobody has to run a script.
+    counts["trimmedProfiles"] = 0
+    for key, profile in (users.items() if isinstance(users, dict) else []):
+        if not isinstance(profile, dict):
+            continue
+        if str(profile.get("accountType") or "personal").lower() == "business":
+            continue
+        spare = [f for f in ("accountType", "plan") if f in profile]
+        if not spare:
+            continue
+        counts["trimmedProfiles"] += 1
+        if not dry:
+            for field in spare:
+                rtdb.reference(f"users/{key}/{field}").delete()
+
     # A last call line was written for support and read by nobody. Old ones go.
     counts["lastCallLines"] = 0
     for key, profile in (users.items() if isinstance(users, dict) else []):
