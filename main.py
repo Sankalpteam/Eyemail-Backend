@@ -1396,6 +1396,11 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
     # The company, and its one space, is made the moment it has a domain.
     _org_ensure(domain, uid)
     rtdb.reference(f"users/{user_node(uid)}/orgDomain").set(domain)
+    current = read_profile(uid)
+    if current:
+        current["orgDomain"] = domain
+        current["panelDomain"] = domain
+        write_profile(uid, current)
 
     return {"status": "added", "domainInfo": domain_record}
 
