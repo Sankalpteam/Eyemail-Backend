@@ -592,15 +592,18 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
     profile_data = {
         "name": clean_name,
         "email": eyemail_address,
-        "accountType": kind,
         "recoveryEmail": recovery_email,
         "recoveryVerified": True,
-        # A business mailbox is never on the free plan: it waits for the plan it chose.
-        "plan": "pending" if kind == "business" else "free",
+        # Only a business mailbox records a kind and a plan. A personal one is personal by
+        # being absent, and free is the default, so neither is written for it.
         "storageUsedBytes": 512,
         "storageLimitBytes": plan_storage_bytes("basic" if kind == "business" else "free"),
         "createdAt": now_iso,
     }
+    if kind == "business":
+        # A business mailbox is never free: it waits for the plan it chose.
+        profile_data["accountType"] = "business"
+        profile_data["plan"] = "pending"
 
     # The agreement, kept as a fact with a date: which words were accepted, and when.
     # Without this there is no way to answer "I never agreed to that" later.
@@ -2728,6 +2731,16 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 if not dry:
                     rtdb.reference(f"mcp_oauth_log/by_client/{client_id}").delete()
 
+    # A last call line was written for support and read by nobody. Old ones go.
+    counts["lastCallLines"] = 0
+    for key, profile in (users.items() if isinstance(users, dict) else []):
+        if not isinstance(profile, dict):
+            continue
+        if rtdb.reference(f"users/{key}/mcp/lastCall").get() is not None:
+            counts["lastCallLines"] += 1
+            if not dry:
+                rtdb.reference(f"users/{key}/mcp/lastCall").delete()
+
     # A signup that was never finished leaves a pending node with a code in it, for ever.
     counts["abandonedSignups"] = 0
     pending = rtdb.reference("pending").get() or {}
@@ -3335,16 +3348,7 @@ async def mcp_endpoint(request: Request, token: str = ""):
                                "Settings, Connections, and copy the address shown there.")},
         )
 
-    try:
-        _mcp_remember(uid, {
-            "at": datetime.now(timezone.utc).isoformat(),
-            "accept": (request.headers.get("accept") or "")[:80],
-            "contentType": (request.headers.get("content-type") or "")[:60],
-            "protocolHeader": (request.headers.get("mcp-protocol-version") or "")[:20],
-            "userAgent": (request.headers.get("user-agent") or "")[:60],
-        })
-    except Exception:
-        pass
+    # The last call used to be kept here for support. Nobody read it, so it is not written.
 
     if not _mcp_take_call(uid):
         return JSONResponse(
