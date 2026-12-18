@@ -1466,27 +1466,39 @@ def org_remove_member(address: str, user=Depends(verify_firebase_user)):
 # mailbox, a subject or a body. If that ever changes, the promise to every customer breaks.
 # ------------------------------------------------------------------------------
 
-def _require_admin(user):
+def _admin_scope(user):
+    """Who is asking, and how much they may see.
+
+    The platform's own account sees every company. A business owner sees only his own. The
+    two are told apart by one flag, and neither can open a mailbox.
+    """
     uid = user["uid"]
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
-    if not profile.get("admin") or not str(uid).lower().endswith("@" + DOMAIN_NAME):
-        raise HTTPException(status_code=403, detail="Not an admin account.")
-    return uid
+    if profile.get("admin") and str(uid).lower().endswith("@" + DOMAIN_NAME):
+        return {"kind": "platform", "uid": uid, "domain": ""}
+    org = _org_for_uid(uid)
+    if org and str(org.get("ownerUid") or "") == uid:
+        return {"kind": "owner", "uid": uid, "domain": str(org.get("domain") or "")}
+    raise HTTPException(status_code=403, detail="Not an admin account.")
+
+
+def _require_admin(user):
+    return _admin_scope(user)["uid"]
 
 
 @app.get("/api/admin/whoami")
 def admin_whoami(user=Depends(verify_firebase_user)):
     """Whether this account may see the admin door. Says no rather than failing loudly."""
     try:
-        _require_admin(user)
-        return {"admin": True}
+        scope = _admin_scope(user)
+        return {"admin": True, "kind": scope["kind"], "domain": scope["domain"]}
     except HTTPException:
-        return {"admin": False}
+        return {"admin": False, "kind": "", "domain": ""}
 
 
 @app.get("/api/admin/accounts")
 def admin_accounts(user=Depends(verify_firebase_user)):
-    _require_admin(user)
+    scope = _admin_scope(user)
     users = rtdb.reference("users").get() or {}
     rows = []
     for key, profile in (users.items() if isinstance(users, dict) else []):
@@ -1498,13 +1510,15 @@ def admin_accounts(user=Depends(verify_firebase_user)):
             "status": str(profile.get("status") or "active"),
             "createdAt": str(profile.get("createdAt") or ""),
         })
+    if scope["kind"] == "owner":
+        rows = [r for r in rows if r["address"].lower().endswith("@" + scope["domain"])]
     rows.sort(key=lambda r: r["address"])
     return {"accounts": rows[:500], "total": len(rows)}
 
 
 @app.get("/api/admin/domains")
 def admin_domains(user=Depends(verify_firebase_user)):
-    _require_admin(user)
+    scope = _admin_scope(user)
     rows = []
     for key, entry in (rtdb.reference("domains").get() or {}).items():
         if not isinstance(entry, dict):
@@ -1517,13 +1531,15 @@ def admin_domains(user=Depends(verify_firebase_user)):
             "owner": str(owner_profile.get("email") or owner_uid),
             "verified": bool((saved or {}).get("verified")),
         })
+    if scope["kind"] == "owner":
+        rows = [r for r in rows if r["domain"] == scope["domain"]]
     rows.sort(key=lambda r: r["domain"])
     return {"domains": rows[:500]}
 
 
 @app.get("/api/admin/space")
 def admin_space(user=Depends(verify_firebase_user)):
-    _require_admin(user)
+    scope = _admin_scope(user)
     users = rtdb.reference("users").get() or {}
     rows = []
     for key, profile in (users.items() if isinstance(users, dict) else []):
@@ -1534,6 +1550,8 @@ def admin_space(user=Depends(verify_firebase_user)):
             "usedBytes": int(profile.get("storageUsedBytes") or 0),
             "limitBytes": int(profile.get("storageLimitBytes") or 0),
         })
+    if scope["kind"] == "owner":
+        rows = [r for r in rows if r["address"].lower().endswith("@" + scope["domain"])]
     rows.sort(key=lambda r: r["usedBytes"], reverse=True)
     return {"accounts": rows[:200]}
 
@@ -1558,7 +1576,7 @@ def admin_payments(user=Depends(verify_firebase_user)):
 
 @app.get("/api/admin/abuse")
 def admin_abuse(user=Depends(verify_firebase_user)):
-    _require_admin(user)
+    scope = _admin_scope(user)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     users = rtdb.reference("users").get() or {}
     rows = []
@@ -1573,6 +1591,8 @@ def admin_abuse(user=Depends(verify_firebase_user)):
             "sentToday": int(sent or 0),
             "limit": PAID_DAILY_EXTERNAL_LIMIT if plan != "free" else FREE_DAILY_EXTERNAL_LIMIT,
         })
+    if scope["kind"] == "owner":
+        rows = [r for r in rows if r["address"].lower().endswith("@" + scope["domain"])]
     rows.sort(key=lambda r: r["sentToday"], reverse=True)
     return {"accounts": rows[:200]}
 
