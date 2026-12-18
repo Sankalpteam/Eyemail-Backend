@@ -1476,6 +1476,8 @@ def _admin_scope(user):
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     if profile.get("admin") and str(uid).lower().endswith("@" + DOMAIN_NAME):
         return {"kind": "platform", "uid": uid, "domain": ""}
+    if profile.get("admin") and profile.get("panelDomain"):
+        return {"kind": "owner", "uid": uid, "domain": str(profile.get("panelDomain"))}
     org = _org_for_uid(uid)
     if org and str(org.get("ownerUid") or "") == uid:
         return {"kind": "owner", "uid": uid, "domain": str(org.get("domain") or "")}
@@ -1484,6 +1486,74 @@ def _admin_scope(user):
 
 def _require_admin(user):
     return _admin_scope(user)["uid"]
+
+
+class AdminSignupRequest(BaseModel):
+    name: str = ""
+    domain: str
+    recovery_email: EmailStr
+    password: str
+
+
+@app.post("/api/admin/signup")
+def admin_signup(payload: AdminSignupRequest):
+    """Make a panel account for a domain. No mailbox is created, and no address is handed out.
+
+    The login is admin@<domain>, which nobody types and nobody sees: the panel sign in asks
+    for the domain and the password, and this is what it maps to.
+    """
+    domain = (payload.domain or "").strip().lower()
+    if not re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", domain) or domain == DOMAIN_NAME:
+        raise HTTPException(status_code=400, detail="Enter a valid domain (for example yourcompany.in)")
+    if len(payload.password or "") < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+
+    uid = f"admin@{domain}"
+    if rtdb.reference(f"users/{user_node(uid)}").get() is not None:
+        raise HTTPException(status_code=409, detail="This domain already has a panel account. Sign in instead.")
+    try:
+        auth.get_user(uid)
+        raise HTTPException(status_code=409, detail="This domain already has a panel account. Sign in instead.")
+    except auth.UserNotFoundError:
+        pass
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not check that domain.")
+
+    try:
+        auth.create_user(
+            uid=uid,
+            email=uid,
+            password=payload.password,
+            display_name=(payload.name or domain)[:60],
+            email_verified=True,
+        )
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not create the panel account.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rtdb.reference(f"users/{user_node(uid)}").set({
+        "name": (payload.name or domain).strip()[:60],
+        "email": uid,
+        "recoveryEmail": str(payload.recovery_email or "").lower(),
+        "recoveryVerified": False,
+        "accountType": "business",
+        "admin": True,
+        "panelDomain": domain,
+        "orgDomain": domain,
+        "plan": "pending",
+        "storageUsedBytes": 0,
+        "storageLimitBytes": plan_storage_bytes("basic"),
+        "createdAt": now_iso,
+    })
+    # The domain is claimed, unverified, so the panel has something to show and the sweep
+    # gives it back if nobody proves it.
+    saved = rtdb.reference(f"domains/{rtdb_safe_key(domain)}").get()
+    if saved is None:
+        rtdb.reference(f"domains/{rtdb_safe_key(domain)}").set({"ownerUid": uid})
+    _org_ensure(domain, uid)
+    return {"status": "created", "domain": domain}
 
 
 @app.get("/api/admin/whoami")
