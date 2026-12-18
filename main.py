@@ -2728,6 +2728,45 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 if not dry:
                     rtdb.reference(f"mcp_oauth_log/by_client/{client_id}").delete()
 
+    # A signup that was never finished leaves a pending node with a code in it, for ever.
+    counts["abandonedSignups"] = 0
+    pending = rtdb.reference("pending").get() or {}
+    if isinstance(pending, dict):
+        for key, entry in list(pending.items()):
+            made = str((entry or {}).get("createdAt") or "") if isinstance(entry, dict) else ""
+            if not made:
+                continue
+            try:
+                age = now.timestamp() - datetime.fromisoformat(made.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                continue
+            if age < 86400:
+                continue
+            counts["abandonedSignups"] += 1
+            if not dry:
+                rtdb.reference(f"pending/{key}").delete()
+
+    # A payment that was never completed is not a record worth keeping after a month.
+    counts["staleOrders"] = 0
+    orders = rtdb.reference("billing_orders").get() or {}
+    if isinstance(orders, dict):
+        for order_id, order in list(orders.items()):
+            if not isinstance(order, dict):
+                continue
+            status = str(order.get("status") or "").lower()
+            if status in ("paid", "active"):
+                continue
+            made = str(order.get("createdAt") or "")
+            try:
+                age = now.timestamp() - datetime.fromisoformat(made.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                continue
+            if age < 30 * 86400:
+                continue
+            counts["staleOrders"] += 1
+            if not dry:
+                rtdb.reference(f"billing_orders/{order_id}").delete()
+
     return {"dryRun": bool(dry), "days": days, "removed": counts}
 
 
