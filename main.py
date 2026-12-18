@@ -2583,6 +2583,87 @@ async def oauth_revoke(request: Request):
 
 
 
+@app.post("/api/internal/cleanup-connector")
+def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None)):
+    """One pass over the connector records, removing what can never be used again.
+
+    Removed: expired tokens, codes that were never exchanged, tokens whose account is gone,
+    and app list lines not used for `days` days. Kept: everything still in use.
+    Call it with dry=1 first, which only counts, then dry=0 to delete.
+    """
+    if not INTERNAL_API_SECRET or not x_api_key or not secrets.compare_digest(x_api_key, INTERNAL_API_SECRET):
+        raise HTTPException(status_code=403, detail="Not allowed.")
+
+    now = datetime.now(timezone.utc)
+    cutoff = now.timestamp() - days * 86400
+    counts = {"expiredTokens": 0, "deadCodes": 0, "orphanTokens": 0, "idleApps": 0}
+    users = rtdb.reference("users").get() or {}
+    live_uids = set()
+    if isinstance(users, dict):
+        for profile in users.values():
+            if isinstance(profile, dict):
+                live_uids.add(str(profile.get("uid") or "")) if profile.get("uid") else None
+
+    def account_alive(uid: str) -> bool:
+        # A uid is an address in this product, so the users node is asked by its key.
+        return bool(uid) and rtdb.reference(f"users/{rtdb_safe_key(uid)}").get() is not None
+
+    for node, label in (("mcp_oauth_tokens", "expiredTokens"), ("mcp_oauth_codes", "deadCodes")):
+        rows = rtdb.reference(node).get() or {}
+        if not isinstance(rows, dict):
+            continue
+        for key, entry in list(rows.items()):
+            if not isinstance(entry, dict):
+                continue
+            uid = str(entry.get("uid") or "")
+            expires = entry.get("expiresAt") or entry.get("createdAt") or ""
+            stale = False
+            try:
+                if isinstance(expires, (int, float)):
+                    stale = float(expires) < now.timestamp()
+                elif isinstance(expires, str) and expires:
+                    stale = datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp() < now.timestamp()
+            except Exception:
+                stale = False
+            if node == "mcp_oauth_codes" and not stale:
+                # A code lives minutes, not days.
+                try:
+                    made = datetime.fromisoformat(str(entry.get("createdAt", "")).replace("Z", "+00:00"))
+                    stale = made.timestamp() < now.timestamp() - 3600
+                except Exception:
+                    stale = False
+            if not account_alive(uid):
+                counts["orphanTokens" if node == "mcp_oauth_tokens" else "deadCodes"] += 1
+                if not dry:
+                    rtdb.reference(f"{node}/{key}").delete()
+                continue
+            if stale:
+                counts[label] += 1
+                if not dry:
+                    rtdb.reference(f"{node}/{key}").delete()
+
+    for key, profile in (users.items() if isinstance(users, dict) else []):
+        if not isinstance(profile, dict):
+            continue
+        apps = profile.get("mcp", {}).get("apps") if isinstance(profile.get("mcp"), dict) else None
+        if not isinstance(apps, dict):
+            continue
+        for app_key, app in list(apps.items()):
+            if not isinstance(app, dict):
+                continue
+            last = str(app.get("lastUsedAt") or "")
+            try:
+                used = datetime.fromisoformat(last.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                continue
+            if used < cutoff:
+                counts["idleApps"] += 1
+                if not dry:
+                    rtdb.reference(f"users/{key}/mcp/apps/{app_key}").delete()
+
+    return {"dryRun": bool(dry), "days": days, "removed": counts}
+
+
 # ==============================================================================
 # 11. CONTACTS (a name and an address, kept on the account)
 # ==============================================================================
