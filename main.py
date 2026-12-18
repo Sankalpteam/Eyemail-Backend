@@ -3601,7 +3601,10 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
         )
     except Exception as exc:
         print(f"[billing] order failed for {uid}: {exc}", flush=True)
-        raise HTTPException(status_code=502, detail="The payment could not be started.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"The payment could not be started. {str(exc)[:180]}",
+        )
 
     rtdb.reference(f"billing_orders/{order_id}").set({
         "uid": uid,
