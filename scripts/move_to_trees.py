@@ -68,8 +68,16 @@ def main():
             moved[tree] += 1
             continue
 
-        db.reference(target).set(record)
+        # The details go under profile/, everything else the person owns stays beside it,
+        # so one folder holds the whole person.
+        details = {k: v for k, v in record.items() if k not in ("addresses", "mcp")}
+        db.reference(f"{target}/profile").set(details)
+        if isinstance(record.get("addresses"), dict):
+            db.reference(f"{target}/addresses").set(record["addresses"])
+        if isinstance(record.get("mcp"), dict):
+            db.reference(f"{target}/mcp").set(record["mcp"])
         db.reference(f"users/{safe(uid)}").set(door)
+        db.reference(f"personal/{safe(uid)}").delete() if tree == "personal" else None
         if tree == "business" and record.get("admin"):
             db.reference(f"business/{safe(domain_of(uid))}/owner").update({
                 "uid": uid, "email": uid, "since": record.get("createdAt", ""),
@@ -86,6 +94,11 @@ def main():
         if sum(moved.values()) != len(personal) + people_in_business:
             print("COUNT DOES NOT MATCH: do not delete anything, send me this line")
             sys.exit(1)
+    # The loose lists go only now, and only the ones that were copied.
+    if not args.dry and os.environ.get("DROP_LOOSE") == "1":
+        for node in ("usernames", "addresses"):
+            db.reference(node).delete()
+            print("removed the loose list:", node)
     print("done", moved)
 
 

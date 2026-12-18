@@ -350,13 +350,18 @@ def read_profile(uid: str) -> dict:
     """
     for path in (profile_path(uid), panel_path(uid), f"users/{user_node(uid)}"):
         found = rtdb.reference(path).get()
-        if isinstance(found, dict):
-            return found
+        if not isinstance(found, dict):
+            continue
+        # New shape: the person's details under profile/, their other things beside it.
+        nested = found.get("profile")
+        if isinstance(nested, dict):
+            return nested
+        return found
     return {}
 
 
 def write_profile(uid: str, data: dict):
-    profile_ref(uid).set(data)
+    profile_ref(uid).child("profile").set(data)
     # The door: enough to find the record, and nothing about the person beyond the address.
     door_ref(uid).set({
         "email": str(uid).lower(),
@@ -602,6 +607,8 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
     existing_user = user_ref.get()
     if existing_user:
         return {"status": "exists", "profile": existing_user}
+    if read_profile(uid):
+        return {"status": "exists", "profile": read_profile(uid)}
 
     # The recovery address must be proven before the mailbox is created.
     verified = rtdb.reference(pending_path(uid, "verified")).get()
@@ -1328,11 +1335,9 @@ def _org_add_used(domain: str, address: str, size_bytes: int) -> None:
         return
     try:
         pool_ref = _org_ref(domain, "storage/usedBytes")
-        current = pool_ref.get() or 0
-        pool_ref.set(int(current) + int(size_bytes))
+        pool_ref.transaction(lambda current: max(0, int(current or 0) + int(size_bytes)))
         share_ref = _org_ref(domain, f"members/{rtdb_safe_key(address)}/usedBytes")
-        share = share_ref.get() or 0
-        share_ref.set(int(share) + int(size_bytes))
+        share_ref.transaction(lambda current: max(0, int(current or 0) + int(size_bytes)))
     except Exception as error:
         print(f"[org] could not count {size_bytes} bytes for {address}: {error}", flush=True)
 
@@ -1639,7 +1644,7 @@ def admin_enable(user=Depends(verify_firebase_user)):
     })
     # A panel account is a business record. Until it owns a domain it waits under
     # business/unclaimed, and it is taken out of the personal tree in the same breath.
-    rtdb.reference(panel_path(uid)).set(profile)
+    rtdb.reference(panel_path(uid)).child("profile").set(profile)
     personal_node = f"personal/{_safe_address(uid)}"
     if rtdb.reference(personal_node).get() is not None:
         rtdb.reference(personal_node).delete()
@@ -1730,11 +1735,17 @@ def admin_space(user=Depends(verify_firebase_user)):
 
 @app.get("/api/admin/payments")
 def admin_payments(user=Depends(verify_firebase_user)):
-    _require_admin(user)
+    scope = _admin_scope(user)
     rows = []
     for order_id, order in (rtdb.reference("billing_orders").get() or {}).items():
         if not isinstance(order, dict):
             continue
+        # An owner is shown his company's orders only. The platform sees all of them.
+        if scope["kind"] == "owner":
+            domain = str(scope.get("domain") or "")
+            address = str(order.get("address") or order.get("uid") or "").lower()
+            if not domain or not address.endswith("@" + domain):
+                continue
         rows.append({
             "id": order_id,
             "address": str(order.get("address") or order.get("uid") or ""),
