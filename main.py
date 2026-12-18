@@ -1162,6 +1162,12 @@ def forgot_password(payload: ForgotPasswordRequest):
 @app.post("/api/domains/add")
 def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_firebase_user)):
     uid = user["uid"]
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    if str(profile.get("accountType") or "personal").lower() != "business":
+        raise HTTPException(
+            status_code=403,
+            detail="A personal mailbox has no domain. Make a business mailbox for that.",
+        )
     domain = payload.domain.strip().lower()
     if not re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", domain) or domain == DOMAIN_NAME:
         raise HTTPException(status_code=400, detail="Enter a valid custom domain (e.g. yourcompany.in)")
@@ -1487,7 +1493,13 @@ def add_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
     _local, _, domain = address.partition("@")
 
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    account_kind = str((rtdb.reference(f"users/{user_node(uid)}").get() or {}).get("accountType") or "personal").lower()
     own_domain = domain == DOMAIN_NAME
+    if account_kind != "business" and not own_domain:
+        raise HTTPException(
+            status_code=403,
+            detail="A personal mailbox holds addresses on eyemail.in only.",
+        )
     verified = False
     if not own_domain:
         record = rtdb.reference(f"users/{user_node(uid)}/domains/{rtdb_safe_key(domain)}").get()
