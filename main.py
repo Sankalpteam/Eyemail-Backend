@@ -3109,7 +3109,10 @@ def _mcp_note_app(uid: str, client_name: str):
     key = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or ""
     node = f"users/{user_node(uid)}/mcp"
     try:
-        # A name is never a reason to refuse a connection.
+        # A name is never a reason to refuse a connection, but a revoked one is not written
+        # back into the list, or Revoke would undo itself on the app's next call.
+        if rtdb.reference(f"{node}/blocked/{key}").get():
+            return key
         app_ref = rtdb.reference(f"{node}/apps/{key}")
         current = app_ref.get() or {}
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -3427,13 +3430,12 @@ def mcp_block_app(app_key: str, user=Depends(verify_firebase_user)):
     rtdb.reference(f"{node}/apps/{app_key}").delete()
     if client_id:
         _mcp_oauth_purge(uid, client_id)
-    # A block would make the same app fail to connect for ever, and the platform reports
-    # that as "denied access", which looks like our address is broken. Regenerate is the
-    # only thing that should stop an app from coming back.
-    try:
-        rtdb.reference(f"{node}/blocked/{app_key}").delete()
-    except Exception:
-        pass
+    # The app still works, because a name is not a permission. The note only stops the name
+    # from coming back into the list, which is what Revoke is for.
+    rtdb.reference(f"{node}/blocked/{app_key}").set({
+        "name": app.get("name", ""),
+        "revokedAt": datetime.now(timezone.utc).isoformat(),
+    })
     return {"status": "revoked", "name": app.get("name", "")}
 
 
