@@ -3129,6 +3129,31 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 if not dry:
                     rtdb.reference(f"mcp_oauth_log/by_client/{client_id}").delete()
 
+    # A domain claimed but never verified is released, so the real owner can have it.
+    counts["releasedDomains"] = 0
+    claimed = rtdb.reference("domains").get() or {}
+    if isinstance(claimed, dict):
+        for key, entry in list(claimed.items()):
+            if not isinstance(entry, dict):
+                continue
+            owner_uid = str(entry.get("ownerUid") or "")
+            if not owner_uid:
+                continue
+            saved = rtdb.reference(f"users/{user_node(owner_uid)}/domains/{key}").get() or {}
+            if isinstance(saved, dict) and saved.get("verified"):
+                continue
+            made = str((saved or {}).get("createdAt") or "")
+            try:
+                age = now.timestamp() - datetime.fromisoformat(made.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                continue
+            if age < 7 * 86400:
+                continue
+            counts["releasedDomains"] += 1
+            if not dry:
+                rtdb.reference(f"domains/{key}").delete()
+                rtdb.reference(f"users/{user_node(owner_uid)}/domains/{key}").delete()
+
     # A mailbox whose login was removed in the console: finish the job.
     counts["orphanMailboxes"] = 0
     for key, profile in (users.items() if isinstance(users, dict) else []):
