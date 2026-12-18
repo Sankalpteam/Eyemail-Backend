@@ -1090,6 +1090,7 @@ def delete_account(user=Depends(verify_firebase_user)):
 
     released = _release_account_extras(uid)
     addresses_released = _address_index_release(uid)
+    _mcp_oauth_purge(uid)
 
     if username:
         rtdb.reference(f"usernames/{rtdb_safe_key(username)}").delete()
@@ -3348,6 +3349,34 @@ def mcp_link(user=Depends(verify_firebase_user)):
     }
 
 
+def _mcp_oauth_purge(uid: str, client_id: str = "") -> dict:
+    """Delete the sign in records that belong to this account.
+
+    Regenerating the address, or stopping an app, used to leave its codes and tokens behind,
+    so the connector nodes filled with entries that could never be used again. A dead token
+    in the database is not harmless: it is a key nobody is watching.
+    """
+    removed = {"codes": 0, "tokens": 0}
+    for node, key in (("mcp_oauth_codes", "codes"), ("mcp_oauth_tokens", "tokens")):
+        try:
+            rows = rtdb.reference(node).get() or {}
+            if not isinstance(rows, dict):
+                continue
+            for entry_key, entry in list(rows.items()):
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("uid") or "") != uid:
+                    continue
+                entry_client = str(entry.get("client_id") or entry.get("clientId") or "")
+                if client_id and entry_client != client_id:
+                    continue
+                rtdb.reference(f"{node}/{entry_key}").delete()
+                removed[key] += 1
+        except Exception as error:
+            print(f"[oauth] purge failed node={node} uid={uid} {error}", flush=True)
+    return removed
+
+
 @app.post("/api/mcp/link")
 def mcp_make_link(user=Depends(verify_firebase_user)):
     """Make the address, or regenerate it.
@@ -3371,7 +3400,12 @@ def mcp_make_link(user=Depends(verify_firebase_user)):
     # A new address means a clean list: the old apps can no longer reach anything.
     rtdb.reference(f"{node}/apps").delete()
     rtdb.reference(f"{node}/blocked").delete()
-    return {"address": f"{CONNECTOR_BASE_URL}/mcp/{token}", "createdAt": now_iso}
+    purged = _mcp_oauth_purge(uid)
+    return {
+        "address": f"{CONNECTOR_BASE_URL}/mcp/{token}",
+        "createdAt": now_iso,
+        "cleared": purged,
+    }
 
 
 @app.post("/api/mcp/apps/{app_key}/revoke")
@@ -3389,7 +3423,10 @@ def mcp_block_app(app_key: str, user=Depends(verify_firebase_user)):
     app = apps.get(app_key) if isinstance(apps, dict) else None
     if not isinstance(app, dict):
         raise HTTPException(status_code=404, detail="That app has not used this address.")
+    client_id = str(app.get("clientId") or "")
     rtdb.reference(f"{node}/apps/{app_key}").delete()
+    if client_id:
+        _mcp_oauth_purge(uid, client_id)
     # A block would make the same app fail to connect for ever, and the platform reports
     # that as "denied access", which looks like our address is broken. Regenerate is the
     # only thing that should stop an app from coming back.
