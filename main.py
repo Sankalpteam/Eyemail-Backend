@@ -1476,8 +1476,9 @@ def _admin_scope(user):
     profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
     if profile.get("admin") and str(uid).lower().endswith("@" + DOMAIN_NAME):
         return {"kind": "platform", "uid": uid, "domain": ""}
-    if profile.get("admin") and profile.get("panelDomain"):
-        return {"kind": "owner", "uid": uid, "domain": str(profile.get("panelDomain"))}
+    if profile.get("admin"):
+        # A panel account with no domain yet: it sees nothing until it adds one.
+        return {"kind": "owner", "uid": uid, "domain": str(profile.get("panelDomain") or "")}
     org = _org_for_uid(uid)
     if org and str(org.get("ownerUid") or "") == uid:
         return {"kind": "owner", "uid": uid, "domain": str(org.get("domain") or "")}
@@ -1556,6 +1557,24 @@ def admin_signup(payload: AdminSignupRequest):
     return {"status": "created", "domain": domain}
 
 
+@app.post("/api/admin/enable")
+def admin_enable(user=Depends(verify_firebase_user)):
+    """Turn the panel on for the account that is already signed in.
+
+    No second login is made and no mailbox is touched: the person signs in with their own
+    address, and this adds one line to their profile. The domain comes later, inside the panel.
+    """
+    uid = user["uid"]
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    if not profile:
+        raise HTTPException(status_code=404, detail="Sign in with an Eyemail account first.")
+    rtdb.reference(f"users/{user_node(uid)}").update({
+        "admin": True,
+        "accountType": "business",
+    })
+    return {"status": "enabled", "address": uid}
+
+
 @app.get("/api/admin/whoami")
 def admin_whoami(user=Depends(verify_firebase_user)):
     """Whether this account may see the admin door. Says no rather than failing loudly."""
@@ -1581,7 +1600,7 @@ def admin_accounts(user=Depends(verify_firebase_user)):
             "createdAt": str(profile.get("createdAt") or ""),
         })
     if scope["kind"] == "owner":
-        rows = [r for r in rows if r["address"].lower().endswith("@" + scope["domain"])]
+        rows = [r for r in rows if scope["domain"] and r["address"].lower().endswith("@" + scope["domain"])]
     rows.sort(key=lambda r: r["address"])
     return {"accounts": rows[:500], "total": len(rows)}
 
@@ -1602,7 +1621,7 @@ def admin_domains(user=Depends(verify_firebase_user)):
             "verified": bool((saved or {}).get("verified")),
         })
     if scope["kind"] == "owner":
-        rows = [r for r in rows if r["domain"] == scope["domain"]]
+        rows = [r for r in rows if scope["domain"] and r["domain"] == scope["domain"]]
     rows.sort(key=lambda r: r["domain"])
     return {"domains": rows[:500]}
 
@@ -1621,7 +1640,7 @@ def admin_space(user=Depends(verify_firebase_user)):
             "limitBytes": int(profile.get("storageLimitBytes") or 0),
         })
     if scope["kind"] == "owner":
-        rows = [r for r in rows if r["address"].lower().endswith("@" + scope["domain"])]
+        rows = [r for r in rows if scope["domain"] and r["address"].lower().endswith("@" + scope["domain"])]
     rows.sort(key=lambda r: r["usedBytes"], reverse=True)
     return {"accounts": rows[:200]}
 
@@ -1662,7 +1681,7 @@ def admin_abuse(user=Depends(verify_firebase_user)):
             "limit": PAID_DAILY_EXTERNAL_LIMIT if plan != "free" else FREE_DAILY_EXTERNAL_LIMIT,
         })
     if scope["kind"] == "owner":
-        rows = [r for r in rows if r["address"].lower().endswith("@" + scope["domain"])]
+        rows = [r for r in rows if scope["domain"] and r["address"].lower().endswith("@" + scope["domain"])]
     rows.sort(key=lambda r: r["sentToday"], reverse=True)
     return {"accounts": rows[:200]}
 
