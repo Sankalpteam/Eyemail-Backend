@@ -1164,6 +1164,91 @@ def forgot_password(payload: ForgotPasswordRequest):
 # ==============================================================================
 # 4. BUSINESS CUSTOM DOMAIN & DNS RECORDS STORAGE (Realtime Database)
 # ==============================================================================
+# ------------------------------------------------------------------------------
+# The company pool
+#
+# A business is one bill and one space. The mail stays with each person, and the space is
+# counted once, on the org. An employee never sees a meter, because a shared pool he cannot
+# see the edges of is not his to worry about.
+# ------------------------------------------------------------------------------
+
+def _org_key(domain: str) -> str:
+    return rtdb_safe_key(str(domain or "").strip().lower())
+
+
+def _org_ref(domain: str, tail: str = ""):
+    key = _org_key(domain)
+    return rtdb.reference(f"orgs/{key}" + (f"/{tail}" if tail else ""))
+
+
+def _org_for_uid(uid: str) -> dict:
+    """The org this account belongs to, or an empty dict for a personal mailbox."""
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    if str(profile.get("accountType") or "personal").lower() != "business":
+        return {}
+    domain = str(profile.get("orgDomain") or "")
+    if not domain:
+        # The domain node is read directly, because it is its own branch, not a field.
+        saved = rtdb.reference(f"users/{user_node(uid)}/domains").get() or {}
+        if isinstance(saved, dict):
+            for row in saved.values():
+                if isinstance(row, dict) and row.get("domain"):
+                    domain = str(row["domain"]).lower()
+                    break
+    if not domain:
+        return {}
+    org = _org_ref(domain).get() or {}
+    if not isinstance(org, dict):
+        return {}
+    org["domain"] = domain
+    return org
+
+
+def _org_ensure(domain: str, owner_uid: str) -> dict:
+    """Make the org if it is not there yet, and never overwrite a real one."""
+    ref = _org_ref(domain)
+    current = ref.get()
+    if isinstance(current, dict) and current.get("ownerUid"):
+        return current
+    now_iso = datetime.now(timezone.utc).isoformat()
+    pool = {
+        "domain": domain,
+        "ownerUid": owner_uid,
+        "plan": "pending",
+        "createdAt": now_iso,
+        "storage": {
+            "limitBytes": PLAN_STORAGE_BYTES.get("basic", FREE_STORAGE_LIMIT_BYTES),
+            "usedBytes": 0,
+        },
+        "members": {
+            rtdb_safe_key(owner_uid): {
+                "address": owner_uid,
+                "role": "owner",
+                "status": "active",
+                "usedBytes": 0,
+                "addedAt": now_iso,
+            }
+        },
+    }
+    ref.set(pool)
+    return pool
+
+
+def _org_add_used(domain: str, address: str, size_bytes: int) -> None:
+    """Count one mail against the company pool, and against the person's share of it."""
+    if not domain or size_bytes <= 0:
+        return
+    try:
+        pool_ref = _org_ref(domain, "storage/usedBytes")
+        current = pool_ref.get() or 0
+        pool_ref.set(int(current) + int(size_bytes))
+        share_ref = _org_ref(domain, f"members/{rtdb_safe_key(address)}/usedBytes")
+        share = share_ref.get() or 0
+        share_ref.set(int(share) + int(size_bytes))
+    except Exception as error:
+        print(f"[org] could not count {size_bytes} bytes for {address}: {error}", flush=True)
+
+
 @app.post("/api/domains/add")
 def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_firebase_user)):
     uid = user["uid"]
@@ -1215,8 +1300,38 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
     rtdb.reference(f"users/{user_node(uid)}/domains/{safe_dom}").set(domain_record)
     # The top level keeps one line: which person owns this domain. A pointer, not a copy.
     dom_ref.set({"ownerUid": uid})
+    # The company, and its one space, is made the moment it has a domain.
+    _org_ensure(domain, uid)
+    rtdb.reference(f"users/{user_node(uid)}/orgDomain").set(domain)
 
     return {"status": "added", "domainInfo": domain_record}
+
+
+@app.get("/api/orgs/storage")
+def org_storage(user=Depends(verify_firebase_user)):
+    """The company's one space, and each person's share of it. The owner's screen reads this."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org:
+        raise HTTPException(status_code=403, detail="Only a business account has a company space.")
+    storage = org.get("storage") or {}
+    members = org.get("members") or {}
+    return {
+        "domain": org.get("domain"),
+        "isOwner": str(org.get("ownerUid") or "") == uid,
+        "plan": org.get("plan", "pending"),
+        "limitBytes": int(storage.get("limitBytes") or 0),
+        "usedBytes": int(storage.get("usedBytes") or 0),
+        "members": [
+            {
+                "address": str((row or {}).get("address") or key.replace(",", ".")),
+                "role": str((row or {}).get("role") or "employee"),
+                "usedBytes": int((row or {}).get("usedBytes") or 0),
+            }
+            for key, row in members.items()
+            if isinstance(row, dict)
+        ],
+    }
 
 
 @app.get("/api/domains")
