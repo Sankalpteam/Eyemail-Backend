@@ -3147,7 +3147,7 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 age = now.timestamp() - datetime.fromisoformat(made.replace("Z", "+00:00")).timestamp()
             except Exception:
                 continue
-            if age < 24 * 3600:
+            if age < 3600:
                 continue
             counts["releasedDomains"] += 1
             if not dry:
