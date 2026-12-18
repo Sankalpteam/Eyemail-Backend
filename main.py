@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import re
@@ -2583,6 +2584,25 @@ async def oauth_revoke(request: Request):
 
 
 
+@app.on_event("startup")
+async def _start_connector_sweep():
+    """Clean the connector records on its own, every six hours.
+
+    A person should never have to run a command to keep this tidy, and a dead token should
+    not sit in the database until someone notices it.
+    """
+    async def sweep():
+        while True:
+            try:
+                cleanup_connector(dry=0, days=30, x_api_key=INTERNAL_API_SECRET)
+            except Exception as error:
+                print(f"[sweep] connector cleanup failed: {error}", flush=True)
+            await asyncio.sleep(6 * 3600)
+
+    if INTERNAL_API_SECRET:
+        asyncio.create_task(sweep())
+
+
 @app.post("/api/internal/cleanup-connector")
 def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None)):
     """One pass over the connector records, removing what can never be used again.
@@ -2641,6 +2661,33 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 counts[label] += 1
                 if not dry:
                     rtdb.reference(f"{node}/{key}").delete()
+
+    # App registrations that nothing points at any more.
+    live_clients = set()
+    for node in ("mcp_oauth_tokens", "mcp_oauth_codes"):
+        rows = rtdb.reference(node).get() or {}
+        if isinstance(rows, dict):
+            for entry in rows.values():
+                if isinstance(entry, dict):
+                    cid = str(entry.get("clientId") or entry.get("client_id") or "")
+                    if cid:
+                        live_clients.add(cid)
+    counts["idleClients"] = 0
+    clients = rtdb.reference("mcp_oauth_clients").get() or {}
+    if isinstance(clients, dict):
+        for client_id, client in list(clients.items()):
+            if client_id in live_clients:
+                continue
+            made = str((client or {}).get("createdAt") or "")
+            try:
+                age = now.timestamp() - datetime.fromisoformat(made.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                age = days * 86400
+            if age < 86400:
+                continue  # a fresh registration may still be in the middle of signing in
+            counts["idleClients"] += 1
+            if not dry:
+                rtdb.reference(f"mcp_oauth_clients/{client_id}").delete()
 
     for key, profile in (users.items() if isinstance(users, dict) else []):
         if not isinstance(profile, dict):
