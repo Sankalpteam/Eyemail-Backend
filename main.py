@@ -1307,6 +1307,131 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
     return {"status": "added", "domainInfo": domain_record}
 
 
+class OrgMemberRequest(BaseModel):
+    address: str = ""
+
+
+@app.post("/api/orgs/members")
+def org_add_member(payload: OrgMemberRequest, user=Depends(verify_firebase_user)):
+    """The owner adds a person. The person sets their own password, and the owner never sees it."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org:
+        raise HTTPException(status_code=403, detail="Only a business account has members.")
+    if str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can add a person.")
+
+    domain = str(org.get("domain") or "").lower()
+    address = (payload.address or "").strip().lower()
+    if "@" not in address:
+        address = f"{address}@{domain}"
+    if not address.endswith("@" + domain):
+        raise HTTPException(status_code=400, detail=f"An address on {domain}, please.")
+    local = address.split("@")[0]
+    if not re.match(r"^[a-z0-9][a-z0-9._-]{1,29}$", local):
+        raise HTTPException(status_code=400, detail="Use letters, numbers, dots, dashes.")
+    if _address_index_get(address):
+        raise HTTPException(status_code=409, detail="That address is already taken.")
+
+    storage = org.get("storage") or {}
+    seats = len([m for m in (org.get("members") or {}).values() if isinstance(m, dict)])
+    if seats >= int(org.get("seatsAllowed") or 50):
+        raise HTTPException(status_code=403, detail="No room for another person on this plan.")
+
+    # A password nobody knows: the person sets their own from the code we mail.
+    throwaway = secrets.token_urlsafe(24)
+    try:
+        auth.create_user(
+            uid=address,
+            email=address,
+            password=throwaway,
+            display_name=local,
+            email_verified=True,
+        )
+    except auth.EmailAlreadyExistsError:
+        raise HTTPException(status_code=409, detail="That address already has a login.")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not make that login.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rtdb.reference(f"users/{user_node(address)}").set({
+        "name": local,
+        "email": address,
+        "accountType": "business",
+        "plan": str(org.get("plan") or "pending"),
+        "orgDomain": domain,
+        "recoveryEmail": "",
+        "recoveryVerified": False,
+        "storageUsedBytes": 0,
+        "storageLimitBytes": int(storage.get("limitBytes") or 0),
+        "createdAt": now_iso,
+    })
+    _address_index_set(address, address, "mailbox", domain)
+    _org_ref(domain, f"members/{rtdb_safe_key(address)}").set({
+        "address": address,
+        "role": "employee",
+        "status": "invited",
+        "usedBytes": 0,
+        "addedAt": now_iso,
+        "addedBy": uid,
+    })
+
+    # The way in: the ordinary reset link, so the person chooses a password we never see.
+    try:
+        code = f"{secrets.randbelow(900000) + 100000}"
+        rtdb.reference(f"pending/{user_node(address)}").set({
+            "code": code,
+            "createdAt": now_iso,
+            "kind": "set-password",
+        })
+        body = (
+            f"Hello,\n\n{uid} has made you a mailbox: {address}\n\n"
+            f"Your code is {code}. Open eyemail.in, press Sign in, then Forgot password, "
+            f"and use this code to choose your own password.\n\n"
+            f"Nobody else knows your password, not even the person who added you.\n"
+        )
+        send_via_brevo("Eyemail", f"no-reply@{DOMAIN_NAME}", address, "Your Eyemail mailbox", body)
+    except Exception as error:
+        print(f"[org] invite mail failed for {address}: {error}", flush=True)
+
+    return {"status": "added", "address": address}
+
+
+@app.delete("/api/orgs/members/{address}")
+def org_remove_member(address: str, user=Depends(verify_firebase_user)):
+    """Take a person out: the login stops, the address is freed, the mail goes with them."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can remove a person.")
+    address = (address or "").strip().lower()
+    if address == uid:
+        raise HTTPException(status_code=400, detail="The owner cannot remove themselves.")
+
+    key = rtdb_safe_key(address)
+    member = _org_ref(str(org.get("domain")), f"members/{key}").get()
+    if not isinstance(member, dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+
+    profile = rtdb.reference(f"users/{user_node(address)}").get() or {}
+    try:
+        for doc in fs_db.collection("users").document(address).collection("emails").stream():
+            doc.reference.delete()
+    except Exception as error:
+        print(f"[org] could not clear mail for {address}: {error}", flush=True)
+    try:
+        auth.delete_user(address)
+    except auth.UserNotFoundError:
+        pass
+    except Exception:
+        pass
+    _address_index_release(address)
+    _mcp_oauth_purge(address)
+    rtdb.reference(f"users/{user_node(address)}").delete()
+    _org_ref(str(org.get("domain")), f"members/{key}").delete()
+    return {"status": "removed", "address": address, "had": bool(profile)}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
