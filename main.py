@@ -328,6 +328,12 @@ def profile_path(uid: str) -> str:
     return f"personal/{_safe_address(uid)}"
 
 
+def panel_path(uid: str) -> str:
+    """A panel account with no domain yet waits here, in the business tree, not among the
+    personal mailboxes. It moves to business/<domain>/owner the moment a domain is added."""
+    return f"business/unclaimed/accounts/{_safe_address(uid)}"
+
+
 def profile_ref(uid: str):
     return rtdb.reference(profile_path(uid))
 
@@ -337,12 +343,16 @@ def door_ref(uid: str):
 
 
 def read_profile(uid: str) -> dict:
-    """The record, from its own tree, falling back to the old flat node until it is moved."""
-    found = profile_ref(uid).get()
-    if isinstance(found, dict):
-        return found
-    old = door_ref(uid).get()
-    return old if isinstance(old, dict) else {}
+    """The record, from its own tree.
+
+    In order: the tree the address belongs to, then the panel's waiting room, then the old
+    flat node, so an account that has not been moved yet still answers.
+    """
+    for path in (profile_path(uid), panel_path(uid), f"users/{user_node(uid)}"):
+        found = rtdb.reference(path).get()
+        if isinstance(found, dict):
+            return found
+    return {}
 
 
 def write_profile(uid: str, data: dict):
@@ -1627,7 +1637,17 @@ def admin_enable(user=Depends(verify_firebase_user)):
         "accountType": "business",
         "panelSince": datetime.now(timezone.utc).isoformat(),
     })
-    write_profile(uid, profile)
+    # A panel account is a business record. Until it owns a domain it waits under
+    # business/unclaimed, and it is taken out of the personal tree in the same breath.
+    rtdb.reference(panel_path(uid)).set(profile)
+    personal_node = f"personal/{_safe_address(uid)}"
+    if rtdb.reference(personal_node).get() is not None:
+        rtdb.reference(personal_node).delete()
+    door_ref(uid).set({
+        "email": str(uid).lower(),
+        "tree": "business",
+        "domain": "",
+    })
     # An address on our own domain is a platform admin; one on a customer domain owns it.
     if domain_of(uid) and domain_of(uid) != DOMAIN_NAME:
         rtdb.reference(f"business/{rtdb_safe_key(domain_of(uid))}/owner").update({
@@ -1635,7 +1655,7 @@ def admin_enable(user=Depends(verify_firebase_user)):
             "email": uid,
             "since": profile["panelSince"],
         })
-    return {"status": "enabled", "address": uid, "tree": tree_of(uid)}
+    return {"status": "enabled", "address": uid, "tree": "business"}
 
 
 @app.get("/api/admin/whoami")
