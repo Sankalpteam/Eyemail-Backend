@@ -2708,6 +2708,26 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 if not dry:
                     rtdb.reference(f"users/{key}/mcp/apps/{app_key}").delete()
 
+    # The sign in log: keep a week, drop the rest, or it grows with every connection.
+    counts["logEntries"] = 0
+    keep_after = (now - timedelta(days=7)).isoformat()
+    recent = rtdb.reference("mcp_oauth_log/_recent").get() or {}
+    if isinstance(recent, dict):
+        for key, entry in list(recent.items()):
+            at = str((entry or {}).get("at") or "") if isinstance(entry, dict) else ""
+            if at and at < keep_after:
+                counts["logEntries"] += 1
+                if not dry:
+                    rtdb.reference(f"mcp_oauth_log/_recent/{key}").delete()
+    by_client = rtdb.reference("mcp_oauth_log/by_client").get() or {}
+    if isinstance(by_client, dict):
+        for client_id, entry in list(by_client.items()):
+            at = str((entry or {}).get("at") or "") if isinstance(entry, dict) else ""
+            if at and at < keep_after:
+                counts["logEntries"] += 1
+                if not dry:
+                    rtdb.reference(f"mcp_oauth_log/by_client/{client_id}").delete()
+
     return {"dryRun": bool(dry), "days": days, "removed": counts}
 
 
