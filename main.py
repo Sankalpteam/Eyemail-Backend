@@ -1447,7 +1447,7 @@ def org_add_member(payload: OrgMemberRequest, user=Depends(verify_firebase_user)
         raise HTTPException(status_code=500, detail="Could not make that login.")
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    rtdb.reference(f"users/{user_node(address)}").set({
+    write_profile(address, {
         "name": local,
         "email": address,
         "accountType": "business",
@@ -1488,6 +1488,30 @@ def org_add_member(payload: OrgMemberRequest, user=Depends(verify_firebase_user)
         print(f"[org] invite mail failed for {address}: {error}", flush=True)
 
     return {"status": "added", "address": address}
+
+
+@app.get("/api/orgs/members")
+def org_list_members(user=Depends(verify_firebase_user)):
+    """The people on this company, as the owner sees them. No password is anywhere here."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org:
+        raise HTTPException(status_code=403, detail="Only a business account has members.")
+    if str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can see the people.")
+    rows = []
+    for key, member in (org.get("members") or {}).items():
+        if not isinstance(member, dict):
+            continue
+        rows.append({
+            "address": str(member.get("address") or key.replace(",", ".")),
+            "role": str(member.get("role") or "employee"),
+            "status": str(member.get("status") or "invited"),
+            "usedBytes": int(member.get("usedBytes") or 0),
+            "addedAt": str(member.get("addedAt") or ""),
+        })
+    rows.sort(key=lambda r: r["address"])
+    return {"domain": str(org.get("domain") or ""), "members": rows, "total": len(rows)}
 
 
 @app.delete("/api/orgs/members/{address}")
