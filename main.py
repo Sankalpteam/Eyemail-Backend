@@ -304,6 +304,57 @@ def user_node(uid: str) -> str:
     return rtdb_safe_key(uid)
 
 
+# --- Two trees, one door ---------------------------------------------------------------
+# Personal mail lives under personal/, a business lives under business/<domain>/. The
+# users/ node stays, but only as the door: it says which tree an address lives in, so a
+# lookup by address is one read and never a scan of both.
+
+def tree_of(uid: str) -> str:
+    address = str(uid or "").lower()
+    if "@" in address and address.split("@", 1)[1] != DOMAIN_NAME:
+        return "business"
+    return "personal"
+
+
+def domain_of(uid: str) -> str:
+    address = str(uid or "").lower()
+    return address.split("@", 1)[1] if "@" in address else ""
+
+
+def profile_path(uid: str) -> str:
+    """Where a person's record really lives."""
+    if tree_of(uid) == "business":
+        return f"business/{rtdb_safe_key(domain_of(uid))}/accounts/{_safe_address(uid)}"
+    return f"personal/{_safe_address(uid)}"
+
+
+def profile_ref(uid: str):
+    return rtdb.reference(profile_path(uid))
+
+
+def door_ref(uid: str):
+    return rtdb.reference(f"users/{user_node(uid)}")
+
+
+def read_profile(uid: str) -> dict:
+    """The record, from its own tree, falling back to the old flat node until it is moved."""
+    found = profile_ref(uid).get()
+    if isinstance(found, dict):
+        return found
+    old = door_ref(uid).get()
+    return old if isinstance(old, dict) else {}
+
+
+def write_profile(uid: str, data: dict):
+    profile_ref(uid).set(data)
+    # The door: enough to find the record, and nothing about the person beyond the address.
+    door_ref(uid).set({
+        "email": str(uid).lower(),
+        "tree": tree_of(uid),
+        "domain": domain_of(uid) if tree_of(uid) == "business" else "",
+    })
+
+
 def resolve_uid(value) -> str:
     """usernames/<name> now holds only the uid string; older entries held a dict."""
     if isinstance(value, str):
@@ -617,7 +668,7 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
             "page": f"/settings/terms-of-use/",
         }
     try:
-        user_ref.set(profile_data)
+        write_profile(uid, profile_data)
     except Exception as exc:
         print(f"[signup] profile write failed for {eyemail_address}: {exc}", flush=True)
         try:
@@ -698,7 +749,7 @@ def purge_old_trash(uid: str, days: int = 30, max_docs: int = 25) -> int:
 def get_user_profile(user=Depends(verify_firebase_user)):
     uid = user["uid"]
     purge_old_trash(uid)
-    profile = rtdb.reference(f"users/{user_node(uid)}").get()
+    profile = read_profile(uid)
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found in Realtime Database")
 
@@ -1473,8 +1524,11 @@ def _admin_scope(user):
     two are told apart by one flag, and neither can open a mailbox.
     """
     uid = user["uid"]
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
-    if profile.get("admin") and str(uid).lower().endswith("@" + DOMAIN_NAME):
+    profile = read_profile(uid)
+    owner = rtdb.reference(f"business/{rtdb_safe_key(domain_of(uid))}/owner").get() if domain_of(uid) else None
+    if isinstance(owner, dict) and str(owner.get("uid") or "") == uid:
+        return {"kind": "owner", "uid": uid, "domain": domain_of(uid)}
+    if profile.get("platform") is True:
         return {"kind": "platform", "uid": uid, "domain": ""}
     if profile.get("admin"):
         # A panel account with no domain yet: it sees nothing until it adds one.
@@ -1565,14 +1619,23 @@ def admin_enable(user=Depends(verify_firebase_user)):
     address, and this adds one line to their profile. The domain comes later, inside the panel.
     """
     uid = user["uid"]
-    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    profile = read_profile(uid)
     if not profile:
         raise HTTPException(status_code=404, detail="Sign in with an Eyemail account first.")
-    rtdb.reference(f"users/{user_node(uid)}").update({
+    profile.update({
         "admin": True,
         "accountType": "business",
+        "panelSince": datetime.now(timezone.utc).isoformat(),
     })
-    return {"status": "enabled", "address": uid}
+    write_profile(uid, profile)
+    # An address on our own domain is a platform admin; one on a customer domain owns it.
+    if domain_of(uid) and domain_of(uid) != DOMAIN_NAME:
+        rtdb.reference(f"business/{rtdb_safe_key(domain_of(uid))}/owner").update({
+            "uid": uid,
+            "email": uid,
+            "since": profile["panelSince"],
+        })
+    return {"status": "enabled", "address": uid, "tree": tree_of(uid)}
 
 
 @app.get("/api/admin/whoami")
