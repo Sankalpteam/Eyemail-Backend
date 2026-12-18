@@ -153,6 +153,9 @@ class PublicSignupRequest(BaseModel):
     name: str = ""
     recovery_email: EmailStr
     password: str
+    # A business signup does not ask for an address, so the server may take the next free
+    # one instead of refusing the person whose name is already used.
+    auto_address: bool = False
 
 
 class InternalSendMailRequest(BaseModel):
@@ -731,6 +734,30 @@ def public_signup(payload: PublicSignupRequest):
         raise HTTPException(status_code=400, detail="Password is too long.")
 
     safe_user = rtdb_safe_key(username)
+
+    def _taken(name: str) -> bool:
+        if rtdb.reference(f"usernames/{rtdb_safe_key(name)}").get() is not None:
+            return True
+        try:
+            auth.get_user(f"{name}@{DOMAIN_NAME}")
+            return True
+        except auth.UserNotFoundError:
+            return False
+        except Exception:
+            return False
+
+    if _taken(username) and payload.auto_address:
+        # The same first name is common. Take the next free one rather than stopping.
+        for n in range(2, 40):
+            candidate = f"{username[:26]}{n}"
+            if not _taken(candidate):
+                username = candidate
+                eyemail_address = f"{username}@{DOMAIN_NAME}"
+                safe_user = rtdb_safe_key(username)
+                break
+        else:
+            raise HTTPException(status_code=409, detail="Too many mailboxes share that name. Try another name.")
+
     if rtdb.reference(f"usernames/{safe_user}").get() is not None:
         raise HTTPException(status_code=409, detail=f"{eyemail_address} is already taken.")
 
