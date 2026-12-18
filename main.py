@@ -1818,9 +1818,20 @@ def org_storage(user=Depends(verify_firebase_user)):
         raise HTTPException(status_code=403, detail="Only a business account has a company space.")
     storage = org.get("storage") or {}
     members = org.get("members") or {}
+    is_owner = str(org.get("ownerUid") or "") == uid
+    if not is_owner:
+        mine = (members.get(rtdb_safe_key(uid)) or {})
+        return {
+            "domain": org.get("domain"),
+            "isOwner": False,
+            "plan": org.get("plan", "pending"),
+            "limitBytes": 0,
+            "usedBytes": int(mine.get("usedBytes") or 0),
+            "members": [],
+        }
     return {
         "domain": org.get("domain"),
-        "isOwner": str(org.get("ownerUid") or "") == uid,
+        "isOwner": True,
         "plan": org.get("plan", "pending"),
         "limitBytes": int(storage.get("limitBytes") or 0),
         "usedBytes": int(storage.get("usedBytes") or 0),
