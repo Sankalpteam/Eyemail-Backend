@@ -1432,6 +1432,124 @@ def org_remove_member(address: str, user=Depends(verify_firebase_user)):
     return {"status": "removed", "address": address, "had": bool(profile)}
 
 
+# ------------------------------------------------------------------------------
+# Admin
+#
+# Operations only. Every route here is behind one flag, and not one of them can read a
+# mailbox, a subject or a body. If that ever changes, the promise to every customer breaks.
+# ------------------------------------------------------------------------------
+
+def _require_admin(user):
+    uid = user["uid"]
+    profile = rtdb.reference(f"users/{user_node(uid)}").get() or {}
+    if not profile.get("admin") or not str(uid).lower().endswith("@" + DOMAIN_NAME):
+        raise HTTPException(status_code=403, detail="Not an admin account.")
+    return uid
+
+
+@app.get("/api/admin/whoami")
+def admin_whoami(user=Depends(verify_firebase_user)):
+    """Whether this account may see the admin door. Says no rather than failing loudly."""
+    try:
+        _require_admin(user)
+        return {"admin": True}
+    except HTTPException:
+        return {"admin": False}
+
+
+@app.get("/api/admin/accounts")
+def admin_accounts(user=Depends(verify_firebase_user)):
+    _require_admin(user)
+    users = rtdb.reference("users").get() or {}
+    rows = []
+    for key, profile in (users.items() if isinstance(users, dict) else []):
+        if not isinstance(profile, dict):
+            continue
+        rows.append({
+            "address": str(profile.get("email") or key.replace(",", ".")),
+            "kind": "business" if str(profile.get("accountType") or "").lower() == "business" else "personal",
+            "status": str(profile.get("status") or "active"),
+            "createdAt": str(profile.get("createdAt") or ""),
+        })
+    rows.sort(key=lambda r: r["address"])
+    return {"accounts": rows[:500], "total": len(rows)}
+
+
+@app.get("/api/admin/domains")
+def admin_domains(user=Depends(verify_firebase_user)):
+    _require_admin(user)
+    rows = []
+    for key, entry in (rtdb.reference("domains").get() or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        owner_uid = str(entry.get("ownerUid") or "")
+        owner_profile = rtdb.reference(f"users/{user_node(owner_uid)}").get() or {}
+        saved = rtdb.reference(f"users/{user_node(owner_uid)}/domains/{key}").get() or {}
+        rows.append({
+            "domain": str((saved or {}).get("domain") or key.replace(",", ".")),
+            "owner": str(owner_profile.get("email") or owner_uid),
+            "verified": bool((saved or {}).get("verified")),
+        })
+    rows.sort(key=lambda r: r["domain"])
+    return {"domains": rows[:500]}
+
+
+@app.get("/api/admin/space")
+def admin_space(user=Depends(verify_firebase_user)):
+    _require_admin(user)
+    users = rtdb.reference("users").get() or {}
+    rows = []
+    for key, profile in (users.items() if isinstance(users, dict) else []):
+        if not isinstance(profile, dict):
+            continue
+        rows.append({
+            "address": str(profile.get("email") or key.replace(",", ".")),
+            "usedBytes": int(profile.get("storageUsedBytes") or 0),
+            "limitBytes": int(profile.get("storageLimitBytes") or 0),
+        })
+    rows.sort(key=lambda r: r["usedBytes"], reverse=True)
+    return {"accounts": rows[:200]}
+
+
+@app.get("/api/admin/payments")
+def admin_payments(user=Depends(verify_firebase_user)):
+    _require_admin(user)
+    rows = []
+    for order_id, order in (rtdb.reference("billing_orders").get() or {}).items():
+        if not isinstance(order, dict):
+            continue
+        rows.append({
+            "id": order_id,
+            "address": str(order.get("address") or order.get("uid") or ""),
+            "plan": str(order.get("plan") or ""),
+            "status": str(order.get("status") or ""),
+            "createdAt": str(order.get("createdAt") or ""),
+        })
+    rows.sort(key=lambda r: r["createdAt"], reverse=True)
+    return {"orders": rows[:200]}
+
+
+@app.get("/api/admin/abuse")
+def admin_abuse(user=Depends(verify_firebase_user)):
+    _require_admin(user)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    users = rtdb.reference("users").get() or {}
+    rows = []
+    for key, profile in (users.items() if isinstance(users, dict) else []):
+        if not isinstance(profile, dict):
+            continue
+        address = str(profile.get("email") or key.replace(",", "."))
+        sent = rtdb.reference(f"{usage_path(address, 'daily')}/{today}").get() or 0
+        plan = str(profile.get("plan") or "free").lower()
+        rows.append({
+            "address": address,
+            "sentToday": int(sent or 0),
+            "limit": PAID_DAILY_EXTERNAL_LIMIT if plan != "free" else FREE_DAILY_EXTERNAL_LIMIT,
+        })
+    rows.sort(key=lambda r: r["sentToday"], reverse=True)
+    return {"accounts": rows[:200]}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
