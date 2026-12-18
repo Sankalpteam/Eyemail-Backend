@@ -3662,7 +3662,21 @@ async def cashfree_webhook(request: Request):
 
     now = datetime.now(timezone.utc)
     ends = (now + timedelta(days=billing.PLAN_DAYS)).isoformat()
-    rtdb.reference(f"users/{user_node(uid)}").update({"plan": plan, "planEndsAt": ends})
+    current = read_profile(uid)
+    if current:
+        current["plan"] = plan
+        current["planEndsAt"] = ends
+        if str(current.get("accountType") or "").lower() == "business":
+            write_profile(uid, current)
+        else:
+            write_profile(uid, current)
+    else:
+        rtdb.reference(f"users/{user_node(uid)}").update({"plan": plan, "planEndsAt": ends})
+    # The company's own record says which plan it is on, so the pool size follows the money.
+    company = str((current or {}).get("orgDomain") or "")
+    if company:
+        _org_ref(company, "plan").set(plan)
+        _org_ref(company, "storage/limitBytes").set(plan_storage_bytes(plan))
     rtdb.reference(f"billing_orders/{order_id}").update({
         "status": "paid",
         "paidAt": now.isoformat(),
