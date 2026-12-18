@@ -2587,6 +2587,46 @@ async def oauth_revoke(request: Request):
 
 
 
+def _purge_orphan_mailbox(key: str, profile: dict, dry: bool) -> dict:
+    """Remove a mailbox whose login no longer exists.
+
+    Deleting a person in the Firebase console removes the sign in and nothing else, so the
+    mail, the address line and the connector tokens stayed behind for ever. This is what
+    makes the console delete a complete one.
+    """
+    done = {"mail": 0, "addresses": 0, "tokens": 0}
+    uid = str(profile.get("uid") or profile.get("email") or key.replace(",", "."))
+    if dry:
+        return done
+    try:
+        for doc in fs_db.collection("users").document(uid).collection("emails").stream():
+            doc.reference.delete()
+            done["mail"] += 1
+    except Exception as error:
+        print(f"[orphan] mail delete failed uid={uid} {error}", flush=True)
+        return done
+    try:
+        done["addresses"] = _address_index_release(uid)
+    except Exception:
+        pass
+    try:
+        _release_account_extras(uid)
+    except Exception:
+        pass
+    try:
+        done["tokens"] = _mcp_oauth_purge(uid).get("tokens", 0)
+    except Exception:
+        pass
+    username = str(profile.get("username") or str(profile.get("email", "")).split("@")[0] or "").lower()
+    if username:
+        try:
+            rtdb.reference(f"usernames/{rtdb_safe_key(username)}").delete()
+        except Exception:
+            pass
+    rtdb.reference(f"users/{key}").delete()
+    return done
+
+
 @app.on_event("startup")
 async def _start_connector_sweep():
     """Clean the connector records on its own, every six hours.
@@ -2730,6 +2770,20 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 counts["logEntries"] += 1
                 if not dry:
                     rtdb.reference(f"mcp_oauth_log/by_client/{client_id}").delete()
+
+    # A mailbox whose login was removed in the console: finish the job.
+    counts["orphanMailboxes"] = 0
+    for key, profile in (users.items() if isinstance(users, dict) else []):
+        if not isinstance(profile, dict):
+            continue
+        uid = str(profile.get("uid") or profile.get("email") or key.replace(",", "."))
+        try:
+            auth.get_user(uid)
+        except auth.UserNotFoundError:
+            counts["orphanMailboxes"] += 1
+            _purge_orphan_mailbox(key, profile, bool(dry))
+        except Exception:
+            continue
 
     # A personal profile keeps no kind and no plan any more. Old ones are trimmed here, so
     # nobody has to run a script.
