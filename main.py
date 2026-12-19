@@ -2743,6 +2743,62 @@ def org_set_catchall(payload: CatchAllRequest, user=Depends(verify_firebase_user
     return {"domain": domain, "address": address}
 
 
+@app.get("/api/orgs/overview")
+def org_overview(user=Depends(verify_firebase_user)):
+    """One screen for the owner: how many people, how much space, and how the week went.
+
+    Counts and days only. Nothing here can read a subject or a body, and an employee is not
+    allowed this view at all.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org:
+        raise HTTPException(status_code=404, detail="This account has no company.")
+    if str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner sees the whole company.")
+
+    domain = str(org.get("domain") or "")
+    members = org.get("members") if isinstance(org.get("members"), dict) else {}
+    people = [m for m in members.values() if isinstance(m, dict)]
+    storage = org.get("storage") if isinstance(org.get("storage"), dict) else {}
+
+    # The last seven days, counted from what each mailbox recorded for itself.
+    days = []
+    today = datetime.now(timezone.utc).date()
+    for back in range(6, -1, -1):
+        day = (today - timedelta(days=back)).isoformat()
+        received = sent = 0
+        for member in people:
+            address = str(member.get("address") or "")
+            if not address:
+                continue
+            counter = own_ref(address, f"activity/days/{day}").get() or {}
+            if isinstance(counter, dict):
+                received += int(counter.get("received", 0) or 0)
+                sent += int(counter.get("sent", 0) or 0)
+        days.append({"day": day, "received": received, "sent": sent})
+
+    busiest = sorted(people, key=lambda m: int(m.get("usedBytes", 0) or 0), reverse=True)[:5]
+
+    return {
+        "domain": domain,
+        "plan": str(org.get("plan") or "pending"),
+        "people": len(people),
+        "active": len([m for m in people if str(m.get("status") or "") == "active"]),
+        "invited": len([m for m in people if str(m.get("status") or "") != "active"]),
+        "suspended": len([m for m in people if str(m.get("status") or "") == "suspended"]),
+        "usedBytes": int(storage.get("usedBytes", 0) or 0),
+        "limitBytes": int(storage.get("limitBytes", 0) or 0),
+        "days": days,
+        "busiest": [
+            {"address": str(m.get("address") or ""), "usedBytes": int(m.get("usedBytes", 0) or 0)}
+            for m in busiest
+        ],
+        "weekReceived": sum(d["received"] for d in days),
+        "weekSent": sum(d["sent"] for d in days),
+    }
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
