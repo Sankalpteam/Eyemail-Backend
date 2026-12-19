@@ -1327,10 +1327,16 @@ def forgot_password(payload: ForgotPasswordRequest):
     if not recovery_email or "@" not in recovery_email:
         raise HTTPException(status_code=400, detail="No recovery email linked to this account.")
 
-    try:
-        reset_link = auth.generate_password_reset_link(eyemail_address)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Could not generate reset link: {str(exc)}")
+    # The link points at our own page, so the password a person chooses can be checked
+    # against the company's rules before Firebase is told about it.
+    token = secrets.token_urlsafe(32)
+    own_ref(uid, "resetToken").set({
+        "hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        "at": datetime.now(timezone.utc).isoformat(),
+        "tries": 0,
+        "company": str(profile.get("orgDomain") or ""),
+    })
+    reset_link = f"{CONNECTOR_BASE_URL}/auth/personal/reset.html?t={token}"
 
     body = (
         f"Hi {profile.get('name', username)},\n\n"
@@ -1342,6 +1348,100 @@ def forgot_password(payload: ForgotPasswordRequest):
     send_via_brevo("Eyemail Security", f"security@{DOMAIN_NAME}", recovery_email, f"Reset password for {eyemail_address}", body)
 
     return {"status": "sent", "maskedRecoveryEmail": mask_email(recovery_email)}
+
+
+class ResetRequest(BaseModel):
+    token: str = ""
+    password: str = ""
+
+
+@app.post("/api/auth/reset-password")
+def reset_password_with_token(payload: ResetRequest):
+    """Set a new password from our own page, checked against the company's rules.
+
+    This is the one road a password takes, so the rules a company sets are the rules that
+    actually apply, instead of advice a page happens to follow.
+    """
+    token = (payload.token or "").strip()
+    password = payload.password or ""
+    if not token:
+        raise HTTPException(status_code=400, detail="That link is not complete.")
+
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    found_uid = None
+    found_ref = None
+    # Find the record that holds this token. Tokens are random, so this walks the accounts
+    # of the two trees only, and stops at the first match.
+    candidates = []
+    try:
+        personal_tree = rtdb.reference("personal").get() or {}
+        if isinstance(personal_tree, dict):
+            candidates.extend(personal_tree.keys())
+    except Exception:
+        pass
+    try:
+        unclaimed = rtdb.reference("business/unclaimed/accounts").get() or {}
+        if isinstance(unclaimed, dict):
+            candidates.extend([f"business/unclaimed/accounts/{k}" for k in unclaimed.keys()])
+    except Exception:
+        pass
+
+    for name in candidates:
+        base = f"personal/{name}" if not str(name).startswith("business/") else str(name)
+        stored = rtdb.reference(f"{base}/resetToken").get()
+        if isinstance(stored, dict) and stored.get("hash") == digest:
+            tail = str(name).split("/")[-1]
+            found_uid = tail.replace(",", ".")
+            found_ref = f"{base}/resetToken"
+            stored_at = stored
+            break
+
+    if not found_ref:
+        raise HTTPException(status_code=400, detail="That link has expired or was already used.")
+
+    try:
+        when = datetime.fromisoformat(str(stored_at.get("at")).replace("Z", "+00:00"))
+    except Exception:
+        when = datetime.now(timezone.utc)
+    if (datetime.now(timezone.utc) - when).total_seconds() > 3600:
+        rtdb.reference(found_ref).delete()
+        raise HTTPException(status_code=400, detail="That link has expired. Ask for another.")
+
+    profile = read_profile(found_uid) or {}
+    company = str(stored_at.get("company") or profile.get("orgDomain") or "")
+    if not company:
+        # The record may not carry the domain yet. Find the company that lists this person.
+        try:
+            orgs = rtdb.reference("orgs").get() or {}
+            if isinstance(orgs, dict):
+                for name, org in orgs.items():
+                    members = (org or {}).get("members") if isinstance(org, dict) else None
+                    if isinstance(members, dict) and rtdb_safe_key(found_uid) in members:
+                        company = str(org.get("domain") or name.replace(",", "."))
+                        break
+        except Exception:
+            pass
+    rules = (_org_ref(company, "security").get() if company else {}) or {}
+    if isinstance(rules, dict) and rules:
+        minimum = int(rules.get("minLength", 8) or 8)
+        if len(password) < minimum:
+            raise HTTPException(status_code=400, detail=f"The company asks for at least {minimum} characters.")
+        if rules.get("needNumber") and not re.search(r"\d", password):
+            raise HTTPException(status_code=400, detail="The company asks for a number in the password.")
+        if rules.get("needSymbol") and not re.search(r"[^A-Za-z0-9]", password):
+            raise HTTPException(status_code=400, detail="The company asks for a symbol in the password.")
+
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="A password needs at least six characters.")
+
+    try:
+        auth.update_user(found_uid, password=password)
+    except Exception as error:
+        print(f"[reset] could not set the password for {found_uid}: {error}", flush=True)
+        raise HTTPException(status_code=503, detail="The password could not be set just now.")
+
+    rtdb.reference(found_ref).delete()
+    return {"status": "ok", "address": found_uid}
 
 
 # ==============================================================================
