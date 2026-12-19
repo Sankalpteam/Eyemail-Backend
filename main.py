@@ -3573,6 +3573,39 @@ def _billing_plan_from_amount(amount: float) -> str:
     return ""
 
 
+@app.get("/api/messages")
+def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(verify_firebase_user)):
+    """The mailbox, read on the server, for the caller only.
+
+    The app reads its own mail straight from Firestore. When that read is refused (a rule
+    not published yet, a browser that cannot reach it), the page falls back to this, so a
+    mailbox still opens. Nothing here can reach anyone else's mail: the uid comes from the
+    token, never from the request.
+    """
+    uid = user["uid"]
+    wanted = (folder or "inbox").strip().lower()
+    if wanted not in ("inbox", "sent", "drafts", "spam", "trash", "starred", "all"):
+        wanted = "inbox"
+    take = max(1, min(int(limit_count or 50), 200))
+
+    rows = []
+    try:
+        coll = fs_db.collection("users").document(uid).collection("emails")
+        query = coll.where("folder", "==", wanted) if wanted != "all" else coll
+        for doc in query.stream():
+            data = doc.to_dict() or {}
+            if wanted == "starred" and not data.get("starred"):
+                continue
+            data["id"] = doc.id
+            rows.append(data)
+    except Exception as error:
+        print(f"[messages] read failed for {uid}: {error}", flush=True)
+        raise HTTPException(status_code=503, detail="The mailbox could not be read just now.")
+
+    rows.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
+    return {"folder": wanted, "total": len(rows), "messages": rows[:take]}
+
+
 @app.get("/api/billing/status")
 def billing_status(user=Depends(verify_firebase_user)):
     uid = user["uid"]
