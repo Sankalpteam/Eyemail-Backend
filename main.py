@@ -1612,6 +1612,14 @@ def org_add_member(payload: OrgMemberRequest, user=Depends(verify_firebase_user)
     if str(org.get("ownerUid") or "") != uid:
         raise HTTPException(status_code=403, detail="Only the owner can add a person.")
 
+    # A business mailbox is never free, and this is checked every single time an address is
+    # made, not only at sign up, so a lapsed plan stops new mailboxes the same day.
+    plan = str(org.get("plan") or "").strip().lower()
+    if plan not in ("basic", "business"):
+        raise HTTPException(
+            status_code=402,
+            detail="Buy a plan first. No mailbox can be made on this domain until the plan is paid.",
+        )
     domain = str(org.get("domain") or "").lower()
     address = (payload.address or "").strip().lower()
     if "@" not in address:
