@@ -2254,6 +2254,19 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
             if "@" in candidate and not candidate.endswith("@"):
                 sender_email = candidate
                 break
+    # A business mailbox is never free. Until its company has paid, it does not send, and
+    # it says so, rather than quietly using the personal limits.
+    if str(user_data.get("accountType") or "").lower() == "business":
+        company = str(user_data.get("orgDomain") or "")
+        company_plan = str((_org_ref(company, "plan").get() if company else "") or "").lower()
+        own_plan = str(user_data.get("plan") or "").lower()
+        if company_plan in ("", "pending", "free") and own_plan in ("", "pending", "free"):
+            raise HTTPException(
+                status_code=402,
+                detail="This mailbox waits for its plan. The owner pays on the Payments screen, "
+                       "and mail starts the moment it is confirmed.",
+            )
+
     user_plan = user_data.get("plan", "free")
     current_used = int(user_data.get("storageUsedBytes", 0))
 
