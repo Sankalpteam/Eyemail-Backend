@@ -4228,7 +4228,7 @@ async def mcp_debug(token: str):
 def mcp_health(user=Depends(verify_firebase_user)):
     """Is the address live, and what does it offer. For when a platform says "denied"."""
     uid = user["uid"]
-    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/link").get() or {}
+    stored = own_ref(uid, "mcp/link").get() or {}
     token = str(stored.get("value") or "")
     live = bool(token) and _mcp_uid_for(token) == uid
     return {
@@ -4298,9 +4298,9 @@ async def mcp_probe(token: str, request: Request):
 def mcp_link(user=Depends(verify_firebase_user)):
     """The one address this person gives to apps, and who has used it."""
     uid = user["uid"]
-    stored = rtdb.reference(f"users/{user_node(uid)}/mcp/link").get() or {}
-    apps = rtdb.reference(f"users/{user_node(uid)}/mcp/apps").get() or {}
-    blocked = rtdb.reference(f"users/{user_node(uid)}/mcp/blocked").get() or {}
+    stored = own_ref(uid, "mcp/link").get() or {}
+    apps = own_ref(uid, "mcp/apps").get() or {}
+    blocked = own_ref(uid, "mcp/blocked").get() or {}
 
     listed = []
     if isinstance(apps, dict):
