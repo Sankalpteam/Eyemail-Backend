@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 
 import requests
 
@@ -40,9 +41,18 @@ def _headers() -> dict:
     }
 
 
+def safe_id(text: str, limit: int = 50) -> str:
+    """The provider takes letters, numbers, underscore and hyphen only, so an address is
+    turned into one before it leaves. Nothing else about it changes."""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(text or ""))[:limit]
+    return cleaned or "customer"
+
+
 def create_order(order_id: str, amount: int, customer_id: str, email: str, phone: str = "",
                  return_url: str = "") -> dict:
     """Make an order and return the id and the session the page needs."""
+    order_id = safe_id(order_id, 45)
+    customer_id = safe_id(customer_id, 45)
     payload = {
         "order_id": order_id,
         "order_amount": float(amount),

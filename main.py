@@ -3589,7 +3589,7 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
         raise HTTPException(status_code=503, detail="Payments are not switched on yet.")
 
     profile = read_profile(uid)
-    order_id = f"eym_{plan}_{uid[-6:]}_{int(time.time())}"
+    order_id = billing.safe_id(f"eym_{plan}_{uid}_{int(time.time())}", 45)
     try:
         order = billing.create_order(
             order_id=order_id,
