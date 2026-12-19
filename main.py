@@ -338,13 +338,25 @@ def profile_ref(uid: str):
     return rtdb.reference(profile_path(uid))
 
 
+def root_path(uid: str) -> str:
+    """Where this person's folder really is.
+
+    An address on our own domain lives under personal/, unless the panel was switched on
+    for it, in which case its record is in the business tree and everything else must
+    follow it there. One answer, so nothing is written in two places.
+    """
+    if rtdb.reference(panel_path(uid)).get() is not None:
+        return panel_path(uid)
+    return profile_path(uid)
+
+
 def own_path(uid: str, tail: str) -> str:
     """A thing that belongs to one person, inside that person's own folder."""
-    return f"{profile_path(uid)}/{tail}"
+    return f"{root_path(uid)}/{tail}"
 
 
 def own_ref(uid: str, tail: str = ""):
-    return rtdb.reference(own_path(uid, tail) if tail else profile_path(uid))
+    return rtdb.reference(own_path(uid, tail) if tail else root_path(uid))
 
 
 def door_ref(uid: str):
@@ -370,7 +382,7 @@ def read_profile(uid: str) -> dict:
 
 
 def write_profile(uid: str, data: dict):
-    profile_ref(uid).child("profile").set(data)
+    rtdb.reference(root_path(uid)).child("profile").set(data)
     # The door: enough to find the record, and nothing about the person beyond the address.
     door_ref(uid).set({
         "email": str(uid).lower(),
@@ -1366,8 +1378,13 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
 
     safe_dom = rtdb_safe_key(domain)
     dom_ref = rtdb.reference(f"domains/{safe_dom}")
-    if dom_ref.get() is not None:
-        raise HTTPException(status_code=409, detail="This domain is already registered.")
+    existing_pointer = dom_ref.get()
+    if existing_pointer is not None:
+        owner = str((existing_pointer or {}).get("ownerUid") or "") if isinstance(existing_pointer, dict) else ""
+        if owner and owner != uid:
+            raise HTTPException(status_code=409, detail="This domain is registered to another account.")
+        # The same person asking again: finish the job rather than refuse. This is what a
+        # claim made before the records moved looks like from here.
 
     verify_token = f"eyemail-verify={secrets.token_hex(8)}"
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1867,6 +1884,23 @@ def list_domains(user=Depends(verify_firebase_user)):
     """
     uid = user["uid"]
     stored = own_ref(uid, "domains").get() or {}
+    if not isinstance(stored, dict) or not stored:
+        pointers = rtdb.reference("domains").get() or {}
+        recovered = {}
+        if isinstance(pointers, dict):
+            for key, value in pointers.items():
+                owner = str((value or {}).get("ownerUid") or "") if isinstance(value, dict) else ""
+                if owner == uid:
+                    recovered[key] = {
+                        "domain": key.replace(",", "."),
+                        "ownerUid": uid,
+                        "verified": False,
+                        "createdAt": "",
+                        "provider": ses.provider(),
+                        "dnsRecords": [],
+                    }
+        if recovered:
+            stored = recovered
     rows = []
     if isinstance(stored, dict):
         for key, item in list(stored.items()):
