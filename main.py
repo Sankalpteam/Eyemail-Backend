@@ -778,6 +778,15 @@ def purge_old_trash(uid: str, days: int = 30, max_docs: int = 25) -> int:
             user_ref = rtdb.reference(f"users/{user_node(uid)}")
             current = int((user_ref.get() or {}).get("storageUsedBytes", 0))
             user_ref.update({"storageUsedBytes": max(0, current - freed)})
+            # The company pool is the sum of its people, so it goes down with them.
+            company = str((read_profile(uid) or {}).get("orgDomain") or "")
+            if company:
+                _org_ref(company, "storage/usedBytes").transaction(
+                    lambda now: max(0, int(now or 0) - int(freed))
+                )
+                _org_ref(company, f"members/{rtdb_safe_key(uid)}/usedBytes").transaction(
+                    lambda now: max(0, int(now or 0) - int(freed))
+                )
         except Exception as error:
             print(f"[trash] storage not released for {uid}: {error}", flush=True)
     return removed
@@ -2358,7 +2367,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
             if not target_uid:
                 raise HTTPException(status_code=404, detail=f"Address {addr} does not exist.")
 
-            target_user_ref = rtdb.reference(f"users/{user_node(target_uid)}")
+            target_user_ref = rtdb.reference(root_path(target_uid))
             target_profile = target_user_ref.get() or {}
             target_used = int(target_profile.get("storageUsedBytes", 0))
             # A full mailbox must behave the same whether the mail comes from outside or
@@ -2372,6 +2381,10 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
 
             store_message(target_uid, "inbox", False, addr)
             target_user_ref.update({"storageUsedBytes": target_used + msg_size})
+            # An Eyemail to Eyemail mail to a company address counts in the pool too.
+            _pool = str((target_profile or {}).get("orgDomain") or "")
+            if _pool:
+                _org_add_used(_pool, addr, msg_size)
 
             # A mail from another Eyemail user is still mail: it must buzz the phone.
             try:
@@ -2717,7 +2730,7 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
 
     # Cloudflare retries a delivery when the webhook is slow or the connection drops, and
     # the retry arrived as a second copy of the same mail. One mail, stored once.
-    seen_ref = rtdb.reference(f"users/{user_node(target_uid)}/seen")
+    seen_ref = own_ref(target_uid, "seen")
     message_id = str(data.get("messageId") or "").strip()
     if message_id:
         # The mail says what it is. Two different mails never share this, and a retry
@@ -2745,8 +2758,8 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     except Exception as exc:
         print(f"[trash] purge before delivery failed for {target_uid}: {exc}", flush=True)
 
-    target_user_ref = rtdb.reference(f"users/{user_node(target_uid)}")
-    target_profile = target_user_ref.get() or {}
+    target_user_ref = rtdb.reference(root_path(target_uid))
+    target_profile = read_profile(target_uid) or {}
     _used, _limit, target_full = storage_state(target_profile)
     if target_full:
         # The sender is told the mailbox is full instead of losing the mail quietly.
@@ -2778,6 +2791,10 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         **({"truncated": True} if truncated else {}),
     })
     target_user_ref.update({"storageUsedBytes": target_used + msg_size})
+    # The company pool is the owner's number, and every mail to a company address counts in it.
+    _company = str((target_profile or {}).get("orgDomain") or "")
+    if _company:
+        _org_add_used(_company, to_email, msg_size)
 
     # Remember this mail for fifteen minutes, so a retry from the mail service is not
     # stored a second time. Old entries are dropped on the way.
@@ -3073,7 +3090,7 @@ def internal_send_mail(payload: InternalSendMailRequest, _=Depends(verify_intern
         if not target_uid:
             raise HTTPException(status_code=404, detail="Eyemail recipient does not exist")
 
-        target_profile = rtdb.reference(f"users/{user_node(target_uid)}").get() or {}
+        target_profile = read_profile(target_uid)
         _used, _limit, target_full = storage_state(target_profile)
         if target_full:
             raise HTTPException(status_code=507, detail="Recipient mailbox is full.")
@@ -4093,6 +4110,9 @@ def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
     })
     size = len(body.encode()) + len(subject.encode()) + 256
     rtdb.reference(f"users/{user_node(uid)}").update({"storageUsedBytes": used + size})
+    company = str((read_profile(uid) or {}).get("orgDomain") or "")
+    if company:
+        _org_add_used(company, uid, size)
     return True
 
 
