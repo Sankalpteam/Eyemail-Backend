@@ -1555,7 +1555,9 @@ def org_list_members(user=Depends(verify_firebase_user)):
 
 
 class MemberStateRequest(BaseModel):
-    state: str = ""   # "suspended" or "active"
+    state: str = ""          # "suspended" or "active", the whole mailbox
+    incoming: bool | None = None   # mail in, on its own
+    outgoing: bool | None = None   # mail out, on its own
 
 
 @app.post("/api/orgs/members/{address}/state")
@@ -1572,22 +1574,39 @@ def org_set_member_state(address: str, payload: MemberStateRequest, user=Depends
     address = (address or "").strip().lower()
     if address == uid:
         raise HTTPException(status_code=400, detail="The owner cannot suspend themselves.")
-    wanted = (payload.state or "").strip().lower()
-    if wanted not in ("suspended", "active"):
-        raise HTTPException(status_code=400, detail="Say suspended or active.")
-
     domain = str(org.get("domain") or "")
     key = rtdb_safe_key(address)
     member = _org_ref(domain, f"members/{key}").get()
     if not isinstance(member, dict):
         raise HTTPException(status_code=404, detail="That person is not on this account.")
 
-    _org_ref(domain, f"members/{key}/status").set(wanted)
-    record = read_profile(address)
-    if record:
-        record["status"] = wanted
-        write_profile(address, record)
-    return {"status": wanted, "address": address}
+    record = read_profile(address) or {}
+    changed = {}
+
+    # Two directions, each on its own. A whole-mailbox switch turns both off at once.
+    wanted = (payload.state or "").strip().lower()
+    if wanted in ("suspended", "active"):
+        on = wanted == "active"
+        changed["incoming"] = on
+        changed["outgoing"] = on
+        changed["status"] = wanted
+    if payload.incoming is not None:
+        changed["incoming"] = bool(payload.incoming)
+    if payload.outgoing is not None:
+        changed["outgoing"] = bool(payload.outgoing)
+    if not changed:
+        raise HTTPException(status_code=400, detail="Say suspended, active, incoming or outgoing.")
+
+    # A mailbox with either direction off is not simply active, so the word follows the facts.
+    if "status" not in changed:
+        still_on = changed.get("incoming", record.get("incoming", True)) or changed.get("outgoing", record.get("outgoing", True))
+        changed["status"] = "active" if still_on else "suspended"
+
+    for field, value in changed.items():
+        _org_ref(domain, f"members/{key}/{field}").set(value)
+        record[field] = value
+    write_profile(address, record)
+    return {"address": address, **changed}
 
 
 @app.delete("/api/orgs/members/{address}")
@@ -2389,8 +2408,8 @@ def remove_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
 @app.post("/api/send-email")
 def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
     uid = user["uid"]
-    user_ref = rtdb.reference(f"users/{user_node(uid)}")
-    user_data = user_ref.get()
+    user_ref = rtdb.reference(root_path(uid))
+    user_data = read_profile(uid)
 
     if not user_data:
         raise HTTPException(status_code=404, detail="Sender Eyemail profile not found")
@@ -2429,6 +2448,11 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
                        "and mail starts the moment it is confirmed.",
             )
 
+    if user_data.get("outgoing") is False:
+        raise HTTPException(
+            status_code=403,
+            detail="Sending is switched off for this mailbox by its owner. Ask them to switch it on.",
+        )
     if str(user_data.get("status") or "").lower() == "suspended":
         raise HTTPException(
             status_code=403,
@@ -2506,7 +2530,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
     # Same rule for the sender: old Trash is emptied before the mailbox is called full.
     try:
         if purge_old_trash(uid):
-            user_data = user_ref.get() or user_data
+            user_data = read_profile(uid) or user_data
     except Exception as exc:
         print(f"[trash] purge before send failed for {uid}: {exc}", flush=True)
 
@@ -2527,7 +2551,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
                 raise HTTPException(status_code=404, detail=f"Address {addr} does not exist.")
 
             target_user_ref = rtdb.reference(root_path(target_uid))
-            target_profile = target_user_ref.get() or {}
+            target_profile = read_profile(target_uid) or {}
             target_used = int(target_profile.get("storageUsedBytes", 0))
             # A full mailbox must behave the same whether the mail comes from outside or
             # from another Eyemail address, or the quota means nothing.
@@ -2927,6 +2951,9 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
 
     target_user_ref = rtdb.reference(root_path(target_uid))
     target_profile = read_profile(target_uid) or {}
+    if str(target_profile.get("status") or "").lower() == "suspended" or target_profile.get("incoming") is False:
+        raise HTTPException(status_code=403, detail=f"Mailbox {to_email} is not taking mail right now.")
+
     _used, _limit, target_full = storage_state(target_profile)
     if target_full:
         # The sender is told the mailbox is full instead of losing the mail quietly.
