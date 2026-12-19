@@ -28,6 +28,13 @@ PLAN_PRICES = {
 }
 PLAN_DAYS = 30
 
+# How long a plan runs for, in months, and the words the page uses for it.
+TERMS = {
+    "monthly": 1,
+    "six": 6,
+    "yearly": 12,
+}
+
 
 def configured() -> bool:
     return bool(APP_ID and SECRET)

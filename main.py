@@ -4588,7 +4588,8 @@ from payments import cashfree as billing
 
 class BillingOrderRequest(BaseModel):
     plan: str = "basic"
-    quantity: int = 0   # only used for extra space, sold by the gigabyte
+    term: str = "monthly"   # monthly, six or yearly
+    quantity: int = 0       # only used for extra space, sold by the gigabyte
 
 
 def _billing_plan_from_amount(amount: float) -> str:
@@ -4654,12 +4655,20 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
         raise HTTPException(status_code=400, detail="That plan is not on sale.")
     # Extra space is sold by the gigabyte, so the person says how many and the amount follows.
     quantity = int(getattr(payload, "quantity", 0) or 0)
+    term = str(getattr(payload, "term", "monthly") or "monthly").strip().lower()
     if plan == "extra":
         if quantity < 1 or quantity > 50:
             raise HTTPException(status_code=400, detail="Say how many gigabytes, between 1 and 50.")
+        months = 1
+        amount = billing.PLAN_PRICES["extra"] * quantity
     else:
         quantity = 1
-    amount = billing.PLAN_PRICES[plan] * quantity
+        if term not in billing.TERMS:
+            raise HTTPException(status_code=400, detail="Say monthly, six or yearly.")
+        months = billing.TERMS[term]
+        # A longer term is the monthly price for every month of it, so the total is honest
+        # and nobody has to guess what a discount would have been.
+        amount = billing.PLAN_PRICES[plan] * months
     if not billing.configured():
         raise HTTPException(status_code=503, detail="Payments are not switched on yet.")
 
@@ -4684,6 +4693,8 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
     rtdb.reference(f"billing_orders/{order_id}").set({
         "uid": uid,
         "plan": plan,
+        "term": term,
+        "months": months,
         "quantity": quantity,
         "amount": amount,
         "createdAt": datetime.now(timezone.utc).isoformat(),
@@ -4693,6 +4704,7 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
         "orderId": order_id,
         "amount": amount,
         "quantity": quantity,
+        "months": months,
         "sessionId": order.get("payment_session_id", ""),
         "env": billing.ENV,
     }
@@ -4760,7 +4772,8 @@ async def cashfree_webhook(request: Request):
         return {"status": "already granted"}
 
     now = datetime.now(timezone.utc)
-    ends = (now + timedelta(days=billing.PLAN_DAYS)).isoformat()
+    months = int(stored.get("months", 1) or 1)
+    ends = (now + timedelta(days=billing.PLAN_DAYS * months)).isoformat()
     current = read_profile(uid)
 
     if plan == "extra":
