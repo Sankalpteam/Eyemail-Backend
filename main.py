@@ -2394,6 +2394,134 @@ def org_get_policy(address: str, user=Depends(verify_firebase_user)):
     }
 
 
+class SecurityRequest(BaseModel):
+    minLength: int | None = None
+    needNumber: bool | None = None
+    needSymbol: bool | None = None
+    requireCode: bool | None = None
+
+
+@app.get("/api/orgs/security")
+def org_get_security(user=Depends(verify_firebase_user)):
+    """The rules this company sets for its people's passwords and sign in."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org:
+        raise HTTPException(status_code=404, detail="This account has no company.")
+    stored = _org_ref(str(org.get("domain")), "security").get() or {}
+    if not isinstance(stored, dict):
+        stored = {}
+    return {
+        "domain": org.get("domain"),
+        "minLength": int(stored.get("minLength", 8) or 8),
+        "needNumber": bool(stored.get("needNumber", True)),
+        "needSymbol": bool(stored.get("needSymbol", False)),
+        "requireCode": bool(stored.get("requireCode", False)),
+    }
+
+
+@app.post("/api/orgs/security")
+def org_set_security(payload: SecurityRequest, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can change this.")
+    domain = str(org.get("domain") or "")
+    current = _org_ref(domain, "security").get() or {}
+    if not isinstance(current, dict):
+        current = {}
+    if payload.minLength is not None:
+        if payload.minLength < 6 or payload.minLength > 40:
+            raise HTTPException(status_code=400, detail="Give a length between 6 and 40.")
+        current["minLength"] = int(payload.minLength)
+    if payload.needNumber is not None:
+        current["needNumber"] = bool(payload.needNumber)
+    if payload.needSymbol is not None:
+        current["needSymbol"] = bool(payload.needSymbol)
+    if payload.requireCode is not None:
+        current["requireCode"] = bool(payload.requireCode)
+    current["setBy"] = uid
+    current["setAt"] = datetime.now(timezone.utc).isoformat()
+    _org_ref(domain, "security").set(current)
+    return {"domain": domain, **{k: current.get(k) for k in ("minLength", "needNumber", "needSymbol", "requireCode")}}
+
+
+class SignInCodeRequest(BaseModel):
+    address: str = ""
+
+
+class SignInVerifyRequest(BaseModel):
+    address: str = ""
+    code: str = ""
+
+
+@app.post("/api/auth/signin-code")
+def send_signin_code(payload: SignInCodeRequest):
+    """A six digit code, mailed to the recovery address, when the company asks for one.
+
+    The person has already proved the password. This proves the second thing: that the
+    person reading the mailbox is the person who owns the recovery address.
+    """
+    address = (payload.address or "").strip().lower()
+    if "@" not in address:
+        raise HTTPException(status_code=400, detail="That is not an address.")
+    profile = read_profile(address) or {}
+    company = str(profile.get("orgDomain") or "")
+    policy = (_org_ref(company, "security").get() if company else {}) or {}
+    if not isinstance(policy, dict) or not policy.get("requireCode"):
+        return {"required": False}
+
+    recovery = str(profile.get("recoveryEmail") or "").strip().lower()
+    if "@" not in recovery:
+        raise HTTPException(status_code=400,
+                            detail="Your company asks for a code, but no recovery address is set. Ask the owner.")
+
+    take_slot(own_path(address, "limits/signinCode"), max_count=5, window_seconds=3600)
+    code = f"{secrets.randbelow(900000) + 100000}"
+    own_ref(address, "signInCode").set({
+        "hash": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "at": datetime.now(timezone.utc).isoformat(),
+        "tries": 0,
+    })
+    masked = recovery[0] + "***" + recovery[recovery.find("@"):]
+    try:
+        send_via_brevo(
+            "Eyemail", f"no-reply@{DOMAIN_NAME}", recovery,
+            "Your Eyemail sign in code",
+            f"Your code is {code}.\n\nIt works for ten minutes, and once.\n\n"
+            "If you did not try to sign in, change your password now.",
+        )
+    except Exception as error:
+        print(f"[signin] could not mail the code: {error}", flush=True)
+        raise HTTPException(status_code=503, detail="The code could not be sent just now. Try again.")
+    return {"required": True, "sentTo": masked}
+
+
+@app.post("/api/auth/signin-verify")
+def verify_signin_code(payload: SignInVerifyRequest):
+    address = (payload.address or "").strip().lower()
+    code = (payload.code or "").strip()
+    stored = own_ref(address, "signInCode").get() or {}
+    if not isinstance(stored, dict) or not stored.get("hash"):
+        raise HTTPException(status_code=400, detail="Ask for a new code.")
+    try:
+        when = datetime.fromisoformat(str(stored.get("at")).replace("Z", "+00:00"))
+    except Exception:
+        when = datetime.now(timezone.utc)
+    if (datetime.now(timezone.utc) - when).total_seconds() > 600:
+        own_ref(address, "signInCode").delete()
+        raise HTTPException(status_code=400, detail="That code has expired. Ask for a new one.")
+    tries = int(stored.get("tries", 0) or 0) + 1
+    if tries > 6:
+        own_ref(address, "signInCode").delete()
+        raise HTTPException(status_code=429, detail="Too many tries. Ask for a new code.")
+    own_ref(address, "signInCode/tries").set(tries)
+    if hashlib.sha256(code.encode("utf-8")).hexdigest() != stored.get("hash"):
+        raise HTTPException(status_code=400, detail="That code is not right.")
+    own_ref(address, "signInCode").delete()
+    return {"status": "ok"}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
