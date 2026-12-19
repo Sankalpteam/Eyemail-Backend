@@ -1838,10 +1838,12 @@ def org_storage(user=Depends(verify_firebase_user)):
             "usedBytes": int(mine.get("usedBytes") or 0),
             "members": [],
         }
+    profile = read_profile(uid)
     return {
         "domain": org.get("domain"),
         "isOwner": True,
-        "plan": org.get("plan", "pending"),
+        "plan": org.get("plan") or profile.get("plan", "pending"),
+        "planEndsAt": profile.get("planEndsAt", ""),
         "limitBytes": int(storage.get("limitBytes") or 0),
         "usedBytes": int(storage.get("usedBytes") or 0),
         "members": [
