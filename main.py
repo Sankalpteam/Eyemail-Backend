@@ -1554,6 +1554,42 @@ def org_list_members(user=Depends(verify_firebase_user)):
     return {"domain": str(org.get("domain") or ""), "members": rows, "total": len(rows)}
 
 
+class MemberStateRequest(BaseModel):
+    state: str = ""   # "suspended" or "active"
+
+
+@app.post("/api/orgs/members/{address}/state")
+def org_set_member_state(address: str, payload: MemberStateRequest, user=Depends(verify_firebase_user)):
+    """Stop a mailbox, or let it work again, without deleting anything.
+
+    A suspended mailbox keeps its mail and its address; it just cannot send, and its owner
+    sees it as suspended. Nothing here reads a single mail.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can change a mailbox.")
+    address = (address or "").strip().lower()
+    if address == uid:
+        raise HTTPException(status_code=400, detail="The owner cannot suspend themselves.")
+    wanted = (payload.state or "").strip().lower()
+    if wanted not in ("suspended", "active"):
+        raise HTTPException(status_code=400, detail="Say suspended or active.")
+
+    domain = str(org.get("domain") or "")
+    key = rtdb_safe_key(address)
+    member = _org_ref(domain, f"members/{key}").get()
+    if not isinstance(member, dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+
+    _org_ref(domain, f"members/{key}/status").set(wanted)
+    record = read_profile(address)
+    if record:
+        record["status"] = wanted
+        write_profile(address, record)
+    return {"status": wanted, "address": address}
+
+
 @app.delete("/api/orgs/members/{address}")
 def org_remove_member(address: str, user=Depends(verify_firebase_user)):
     """Take a person out: the login stops, the address is freed, the mail goes with them."""
@@ -2275,6 +2311,12 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
                 detail="This mailbox waits for its plan. The owner pays on the Payments screen, "
                        "and mail starts the moment it is confirmed.",
             )
+
+    if str(user_data.get("status") or "").lower() == "suspended":
+        raise HTTPException(
+            status_code=403,
+            detail="This mailbox is suspended by its owner, so it cannot send. Ask them to switch it back on.",
+        )
 
     user_plan = user_data.get("plan", "free")
     current_used = int(user_data.get("storageUsedBytes", 0))
