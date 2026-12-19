@@ -293,6 +293,37 @@ def push_path(uid: str, tail: str = "") -> str:
     return f"{profile_path(uid)}/push" + (f"/{tail}" if tail else "")
 
 
+def _maybe_vacation_reply(uid: str, to_email: str, sender_email: str, subject: str, profile: dict) -> None:
+    """One polite answer to a person, once a day, while they are away."""
+    vacation = (profile or {}).get("vacation") or {}
+    if not isinstance(vacation, dict) or not vacation.get("on"):
+        return
+    sender = (sender_email or "").strip().lower()
+    if "@" not in sender or sender == to_email:
+        return
+    # Never answer a machine: a bounce or another out of office must not start a loop.
+    local = sender.split("@")[0]
+    if local in ("no-reply", "noreply", "mailer-daemon", "postmaster", "bounce", "notifications"):
+        return
+    if sender.endswith(f"@{DOMAIN_NAME}") and str(subject or "").lower().startswith("out of office"):
+        return
+    today = datetime.now(timezone.utc).date().isoformat()
+    key = hashlib.sha256(f"{sender}|{today}".encode("utf-8")).hexdigest()[:24]
+    ref = own_ref(uid, f"vacationReplied/{key}")
+    if ref.get():
+        return
+    ref.set({"to": sender, "at": datetime.now(timezone.utc).isoformat()})
+
+    words = str(vacation.get("message") or "").strip() or "I am away right now and will reply when I am back."
+    until = str(vacation.get("until") or "").strip()
+    if until:
+        words += f"\n\nBack on {until}."
+    try:
+        send_via_brevo("Eyemail", to_email, sender, "Out of office", words)
+    except Exception as error:
+        print(f"[vacation] could not answer {sender}: {error}", flush=True)
+
+
 def _log_activity(uid: str, kind: str, detail: str = "") -> None:
     """One line about what happened in this mailbox, kept short and never the content.
 
@@ -2265,6 +2296,50 @@ def org_remove_alias(address: str, alias: str, user=Depends(verify_firebase_user
     return {"status": "removed", "alias": alias}
 
 
+class VacationRequest(BaseModel):
+    on: bool = False
+    message: str = ""
+    until: str = ""
+
+
+@app.post("/api/orgs/members/{address}/vacation")
+def org_set_vacation(address: str, payload: VacationRequest, user=Depends(verify_firebase_user)):
+    """An out of office reply, set for one person by the owner.
+
+    It answers once to each sender per day, and never answers a machine, so two mailboxes
+    on holiday cannot talk to each other for ever.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can set this.")
+    address = (address or "").strip().lower()
+    if not isinstance(_org_ref(str(org.get("domain")), f"members/{rtdb_safe_key(address)}").get(), dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+
+    record = read_profile(address) or {}
+    record["vacation"] = {
+        "on": bool(payload.on),
+        "message": (payload.message or "").strip()[:600],
+        "until": (payload.until or "").strip()[:10],
+        "setBy": uid,
+        "setAt": datetime.now(timezone.utc).isoformat(),
+    }
+    write_profile(address, record)
+    return {"address": address, **record["vacation"]}
+
+
+@app.get("/api/orgs/members/{address}/vacation")
+def org_get_vacation(address: str, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    record = read_profile((address or "").strip().lower()) or {}
+    stored = record.get("vacation") or {}
+    return {"address": address, **{k: stored.get(k, "" if k != "on" else False) for k in ("on", "message", "until")}}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
@@ -3240,8 +3315,12 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         **({"spamScore": score, "spamReasons": reasons} if target_folder == "spam" else {}),
         **({"truncated": True} if truncated else {}),
     })
-    target_user_ref.update({"storageUsedBytes": target_used + msg_size})
+    _fresh = read_profile(target_uid) or {}
+    _fresh["storageUsedBytes"] = int(_fresh.get("storageUsedBytes", 0) or 0) + msg_size
+    write_profile(target_uid, _fresh)
+    target_profile = _fresh
     _log_activity(target_uid, "received", sender_email)
+    _maybe_vacation_reply(target_uid, to_email, sender_email, subject, target_profile)
     # The company pool is the owner's number, and every mail to a company address counts in it.
     _company = str((target_profile or {}).get("orgDomain") or "")
     if _company:
