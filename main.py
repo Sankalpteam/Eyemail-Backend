@@ -284,18 +284,18 @@ def pending_path(uid: str, tail: str = "") -> str:
 
 
 def under_user(uid: str, tail: str) -> str:
-    """Any record that belongs to a person lives under that person, in one tree."""
-    return f"users/{user_node(uid)}/{tail}"
+    """Any record that belongs to a person lives in that person's own folder."""
+    return f"{profile_path(uid)}/{tail}"
 
 
 def push_path(uid: str, tail: str = "") -> str:
-    """Everything about notifications for one person lives under their own record."""
-    return f"users/{user_node(uid)}/push" + (f"/{tail}" if tail else "")
+    """Everything about notifications for one person lives in their own folder."""
+    return f"{profile_path(uid)}/push" + (f"/{tail}" if tail else "")
 
 
 def usage_path(uid: str, tail: str = "") -> str:
     """Daily counts and rate counters belong to the person they count."""
-    return f"users/{user_node(uid)}/usage" + (f"/{tail}" if tail else "")
+    return f"{profile_path(uid)}/usage" + (f"/{tail}" if tail else "")
 
 
 def user_node(uid: str) -> str:
@@ -336,6 +336,15 @@ def panel_path(uid: str) -> str:
 
 def profile_ref(uid: str):
     return rtdb.reference(profile_path(uid))
+
+
+def own_path(uid: str, tail: str) -> str:
+    """A thing that belongs to one person, inside that person's own folder."""
+    return f"{profile_path(uid)}/{tail}"
+
+
+def own_ref(uid: str, tail: str = ""):
+    return rtdb.reference(own_path(uid, tail) if tail else profile_path(uid))
 
 
 def door_ref(uid: str):
@@ -645,7 +654,7 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_fireba
 
     # The one place receiving looks: address to account.
     _address_index_set(eyemail_address, uid, kind="mailbox", domain=DOMAIN_NAME)
-    rtdb.reference(f"users/{user_node(uid)}/addresses/{_safe_address(eyemail_address)}").set({
+    own_ref(uid, f"addresses/{_safe_address(eyemail_address)}").set({
         "address": eyemail_address,
         "kind": "mailbox",
         "domain": DOMAIN_NAME,
@@ -1032,7 +1041,7 @@ def verify_login_otp(payload: VerifyLoginOtpRequest, user=Depends(verify_firebas
         raise HTTPException(status_code=400, detail="Invalid OTP code. Please try again.")
 
     otp_ref.delete()
-    rtdb.reference(f"users/{user_node(uid)}/lastLoginAt").set(datetime.now(timezone.utc).isoformat())
+    rtdb.reference(own_path(uid, "profile/lastLoginAt")).set(datetime.now(timezone.utc).isoformat())
     return {"status": "verified"}
 
 
@@ -1144,7 +1153,7 @@ def _release_account_extras(uid: str):
 
     # Domains this person claimed, from the copy inside their own node.
     try:
-        mine = rtdb.reference(f"users/{user_node(uid)}/domains").get() or {}
+        mine = own_ref(uid, "domains").get() or {}
         if isinstance(mine, dict):
             for safe_dom, record in list(mine.items()):
                 shared = rtdb.reference(f"domains/{safe_dom}").get()
@@ -1284,7 +1293,7 @@ def _org_for_uid(uid: str) -> dict:
     domain = str(profile.get("orgDomain") or "")
     if not domain:
         # The domain node is read directly, because it is its own branch, not a field.
-        saved = rtdb.reference(f"users/{user_node(uid)}/domains").get() or {}
+        saved = own_ref(uid, "domains").get() or {}
         if isinstance(saved, dict):
             for row in saved.values():
                 if isinstance(row, dict) and row.get("domain"):
@@ -1390,7 +1399,7 @@ def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_f
         "dnsRecords": dns_records,
     }
     # The record itself lives inside the person's own node, one place.
-    rtdb.reference(f"users/{user_node(uid)}/domains/{safe_dom}").set(domain_record)
+    own_ref(uid, f"domains/{safe_dom}").set(domain_record)
     # The top level keeps one line: which person owns this domain. A pointer, not a copy.
     dom_ref.set({"ownerUid": uid})
     # The company, and its one space, is made the moment it has a domain.
@@ -1855,7 +1864,7 @@ def list_domains(user=Depends(verify_firebase_user)):
     as if it had never been added.
     """
     uid = user["uid"]
-    stored = rtdb.reference(f"users/{user_node(uid)}/domains").get() or {}
+    stored = own_ref(uid, "domains").get() or {}
     rows = []
     if isinstance(stored, dict):
         for key, item in list(stored.items()):
@@ -1879,7 +1888,7 @@ def list_domains(user=Depends(verify_firebase_user)):
                     item["dnsRecords"] = [r for r in fresh if r.get("value")]
                     item["provider"] = "ses"
                     item["verified"] = False
-                    rtdb.reference(f"users/{user_node(uid)}/domains/{key}").set(item)
+                    own_ref(uid, f"domains/{key}").set(item)
                 except Exception as error:
                     print(f"[domains] refresh failed domain={item.get('domain')} {error}", flush=True)
             rows.append({
@@ -1916,7 +1925,7 @@ def remove_business_domain(payload: RemoveDomainRequest, user=Depends(verify_fir
     if owner and owner != uid:
         raise HTTPException(status_code=403, detail="This domain belongs to another account.")
 
-    rtdb.reference(f"users/{user_node(uid)}/domains/{safe_dom}").delete()
+    own_ref(uid, f"domains/{safe_dom}").delete()
     rtdb.reference(f"domains/{safe_dom}").delete()
     if ses.configured():
         ses.delete_identity(domain)
@@ -1957,7 +1966,7 @@ def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_fireb
     uid = user["uid"]
     domain = payload.domain.strip().lower()
     safe_dom = rtdb_safe_key(domain)
-    own_ref = rtdb.reference(f"users/{user_node(uid)}/domains/{safe_dom}")
+    own_ref = own_ref(uid, f"domains/{safe_dom}")
     record = own_ref.get()
     if not record:
         raise HTTPException(status_code=404, detail="Add the domain first.")
@@ -2082,7 +2091,7 @@ def _address_index_release(uid: str) -> int:
     """Give every address of this account back, so the names can be used again."""
     released = 0
     try:
-        mine = rtdb.reference(f"users/{user_node(uid)}/addresses").get() or {}
+        mine = own_ref(uid, "addresses").get() or {}
         if isinstance(mine, dict):
             for _key, item in list(mine.items()):
                 address = str((item or {}).get("address") or "")
@@ -2098,7 +2107,7 @@ def _address_index_release(uid: str) -> int:
 def list_addresses(user=Depends(verify_firebase_user)):
     """Every address this account can send as and receive on."""
     uid = user["uid"]
-    stored = rtdb.reference(f"users/{user_node(uid)}/addresses").get() or {}
+    stored = own_ref(uid, "addresses").get() or {}
     rows = []
     if isinstance(stored, dict):
         for item in stored.values():
@@ -2135,7 +2144,7 @@ def add_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
         )
     verified = False
     if not own_domain:
-        record = rtdb.reference(f"users/{user_node(uid)}/domains/{rtdb_safe_key(domain)}").get()
+        record = own_ref(uid, f"domains/{rtdb_safe_key(domain)}").get()
         verified = bool(isinstance(record, dict) and record.get("verified"))
 
     if not own_domain and not verified:
