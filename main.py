@@ -2630,6 +2630,85 @@ def verify_signin_code(payload: SignInVerifyRequest):
     return {"status": "ok"}
 
 
+class ImportRequest(BaseModel):
+    addresses: list[str] = []
+
+
+@app.post("/api/orgs/members/import")
+def org_import_members(payload: ImportRequest, user=Depends(verify_firebase_user)):
+    """Make many mailboxes from a list, in one go.
+
+    Each name goes through the same checks as one made by hand: the plan must be paid, the
+    address must be free, and a password stays unknown until the person sets their own.
+    Nothing here is all-or-nothing: what can be made is made, and what cannot is reported.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can add people.")
+
+    plan = str(org.get("plan") or "").strip().lower()
+    if plan not in ("basic", "business"):
+        raise HTTPException(status_code=402,
+                            detail="Buy a plan first. No mailbox can be made until the plan is paid.")
+
+    domain = str(org.get("domain") or "").lower()
+    wanted = []
+    seen = set()
+    for raw in payload.addresses or []:
+        name = str(raw or "").strip().lower()
+        if not name:
+            continue
+        if "@" not in name:
+            name = f"{name}@{domain}"
+        if name in seen:
+            continue
+        seen.add(name)
+        wanted.append(name)
+
+    if not wanted:
+        raise HTTPException(status_code=400, detail="Give at least one name.")
+    if len(wanted) > 200:
+        raise HTTPException(status_code=400, detail="Two hundred at a time, please.")
+
+    made, skipped = [], []
+    for address in wanted:
+        local = address.split("@")[0]
+        if not address.endswith("@" + domain):
+            skipped.append({"address": address, "why": f"not on {domain}"})
+            continue
+        if not re.match(r"^[a-z0-9][a-z0-9._-]{1,29}$", local):
+            skipped.append({"address": address, "why": "not a usable name"})
+            continue
+        if _address_index_get(address):
+            skipped.append({"address": address, "why": "already taken"})
+            continue
+        try:
+            auth.create_user(uid=address, email=address, password=secrets.token_urlsafe(24),
+                             display_name=local, email_verified=True)
+        except auth.EmailAlreadyExistsError:
+            skipped.append({"address": address, "why": "already has a login"})
+            continue
+        except Exception as error:
+            skipped.append({"address": address, "why": f"could not make the login: {error}"})
+            continue
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        write_profile(address, {
+            "name": local, "email": address, "accountType": "business",
+            "plan": plan, "orgDomain": domain, "status": "invited",
+            "storageUsedBytes": 0, "createdAt": now_iso,
+        })
+        _org_ref(domain, f"members/{rtdb_safe_key(address)}").set({
+            "address": address, "role": "employee", "status": "invited",
+            "addedAt": now_iso, "usedBytes": 0,
+        })
+        _address_index_set(address, address, kind="mailbox", domain=domain)
+        made.append(address)
+
+    return {"made": made, "skipped": skipped, "total": len(wanted)}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
