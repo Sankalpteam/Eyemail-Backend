@@ -2340,6 +2340,60 @@ def org_get_vacation(address: str, user=Depends(verify_firebase_user)):
     return {"address": address, **{k: stored.get(k, "" if k != "on" else False) for k in ("on", "message", "until")}}
 
 
+class PolicyRequest(BaseModel):
+    scope: str = ""            # "anyone" or "internal"
+    outsideLimit: int | None = None
+
+
+@app.post("/api/orgs/members/{address}/policy")
+def org_set_policy(address: str, payload: PolicyRequest, user=Depends(verify_firebase_user)):
+    """What one person is allowed to do with their mail, set by the owner.
+
+    Two things, and both are about sending: who they may write to, and how many outside
+    mails a day. Nothing here touches what they can read.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can set this.")
+    address = (address or "").strip().lower()
+    if not isinstance(_org_ref(str(org.get("domain")), f"members/{rtdb_safe_key(address)}").get(), dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+
+    record = read_profile(address) or {}
+    policy = record.get("policy") if isinstance(record.get("policy"), dict) else {}
+    scope = (payload.scope or "").strip().lower()
+    if scope:
+        if scope not in ("anyone", "internal"):
+            raise HTTPException(status_code=400, detail="Say anyone or internal.")
+        policy["scope"] = scope
+    if payload.outsideLimit is not None:
+        limit = int(payload.outsideLimit)
+        if limit < 0 or limit > 2000:
+            raise HTTPException(status_code=400, detail="Give a daily number between 0 and 2000.")
+        policy["outsideLimit"] = limit
+    policy["setBy"] = uid
+    policy["setAt"] = datetime.now(timezone.utc).isoformat()
+    record["policy"] = policy
+    write_profile(address, record)
+    return {"address": address, **policy}
+
+
+@app.get("/api/orgs/members/{address}/policy")
+def org_get_policy(address: str, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    record = read_profile((address or "").strip().lower()) or {}
+    policy = record.get("policy") if isinstance(record.get("policy"), dict) else {}
+    return {
+        "address": address,
+        "scope": policy.get("scope", "anyone"),
+        "outsideLimit": int(policy.get("outsideLimit", 0) or 0),
+    }
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
@@ -2912,7 +2966,18 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
             "ccText": ", ".join(cc_list), "bcc": bcc_list}
 
     # CASE B: at least one external recipient -> Brevo
+    policy = user_data.get("policy") if isinstance(user_data.get("policy"), dict) else {}
     daily_limit = PAID_DAILY_EXTERNAL_LIMIT if user_plan != "free" else FREE_DAILY_EXTERNAL_LIMIT
+    if int(policy.get("outsideLimit", 0) or 0) > 0:
+        daily_limit = int(policy["outsideLimit"])
+    # A company may keep its people writing only to each other. That is the owner's call.
+    if str(policy.get("scope") or "anyone").lower() == "internal":
+        company = str(user_data.get("orgDomain") or "")
+        if company and not to_email.endswith(f"@{company}") and not to_email.endswith(f"@{DOMAIN_NAME}"):
+            raise HTTPException(
+                status_code=403,
+                detail="This mailbox may write only inside the company. Ask the owner to change that.",
+            )
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     # One person cannot send faster than this, whatever the daily allowance.
     take_slot(usage_path(uid, "limits/send"), max_count=30, window_seconds=60)
