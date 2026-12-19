@@ -2709,6 +2709,40 @@ def org_import_members(payload: ImportRequest, user=Depends(verify_firebase_user
     return {"made": made, "skipped": skipped, "total": len(wanted)}
 
 
+class CatchAllRequest(BaseModel):
+    address: str = ""
+
+
+@app.get("/api/orgs/catchall")
+def org_get_catchall(user=Depends(verify_firebase_user)):
+    """The mailbox that takes mail sent to a name that does not exist."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org:
+        raise HTTPException(status_code=404, detail="This account has no company.")
+    stored = _org_ref(str(org.get("domain")), "catchAll").get() or ""
+    return {"domain": org.get("domain"), "address": str(stored or "")}
+
+
+@app.post("/api/orgs/catchall")
+def org_set_catchall(payload: CatchAllRequest, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can set this.")
+    domain = str(org.get("domain") or "")
+    address = (payload.address or "").strip().lower()
+    if not address:
+        _org_ref(domain, "catchAll").delete()
+        return {"domain": domain, "address": ""}
+    if "@" not in address:
+        address = f"{address}@{domain}"
+    if not _address_index_get(address):
+        raise HTTPException(status_code=400, detail="That mailbox does not exist yet. Make it first.")
+    _org_ref(domain, "catchAll").set(address)
+    return {"domain": domain, "address": address}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
@@ -3615,11 +3649,29 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
             _fan_out_group(to_email, group, data, sender_email, sender_name, subject, body)
             return {"status": "group", "to": to_email, "delivered": len(group)}
 
-    if not to_email or (not indexed_uid and not to_email.endswith(f"@{DOMAIN_NAME}")):
+    # A company's own domain is a real place for mail, and its catch-all may take a name
+    # that does not exist. This is decided before anything is refused.
+    caught = ""
+    catch_domain = to_email.split("@")[-1] if "@" in to_email else ""
+    catch_all = ""
+    if catch_domain and catch_domain != DOMAIN_NAME:
+        try:
+            catch_all = rtdb.reference(f"orgs/{rtdb_safe_key(catch_domain)}/catchAll").get() or ""
+        except Exception:
+            catch_all = ""
+
+    if not to_email or (not indexed_uid and not to_email.endswith(f"@{DOMAIN_NAME}")
+                        and not (isinstance(catch_all, str) and "@" in catch_all)):
         raise HTTPException(status_code=400, detail="Invalid recipient domain")
 
     target_username = rtdb_safe_key(to_email.split("@")[0])
     target_uid = indexed_uid or resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+
+    if not target_uid and isinstance(catch_all, str) and "@" in catch_all and _address_index_get(catch_all):
+        caught = to_email
+        to_email = catch_all
+        target_uid = _address_index_get(catch_all)
+        target_username = rtdb_safe_key(to_email.split("@")[0])
 
     if not target_uid:
         raise HTTPException(status_code=404, detail=f"Mailbox {to_email} does not exist")
@@ -3682,6 +3734,7 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         "from": sender_email,
         "fromName": sender_name or sender_email,
         "to": to_email,
+        **({"caughtFrom": caught} if caught else {}),
         "subject": subject,
         "body": body,
         "cc": incoming_cc,
