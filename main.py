@@ -1609,6 +1609,51 @@ def org_set_member_state(address: str, payload: MemberStateRequest, user=Depends
     return {"address": address, **changed}
 
 
+@app.post("/api/orgs/members/{address}/reset")
+def org_send_password_reset(address: str, user=Depends(verify_firebase_user)):
+    """Send the person a link to set their own password.
+
+    The owner asks; the link goes to the person, never to the owner, so a password still
+    cannot be known by anyone but its owner.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can send a reset.")
+    address = (address or "").strip().lower()
+    if "@" not in address:
+        raise HTTPException(status_code=400, detail="That is not an address.")
+    key = rtdb_safe_key(address)
+    member = _org_ref(str(org.get("domain")), f"members/{key}").get()
+    if not isinstance(member, dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+
+    try:
+        link = auth.generate_password_reset_link(address)
+    except Exception:
+        raise HTTPException(status_code=404, detail="That address has no login to reset.")
+
+    sent = False
+    try:
+        send_via_brevo(
+            "Eyemail",
+            f"no-reply@{DOMAIN_NAME}",
+            address,
+            "Set your Eyemail password",
+            "Someone who runs your company's mail asked us to send you this.\n\n"
+            "Open this to choose a new password:\n\n"
+            f"{link}\n\n"
+            "If you did not expect this, you can ignore it. Nothing changes until you set one.",
+        )
+        sent = True
+    except Exception as error:
+        print(f"[reset] could not mail {address}: {error}", flush=True)
+
+    if not sent:
+        raise HTTPException(status_code=503, detail="The mail could not be sent just now. Try again.")
+    return {"status": "sent", "address": address}
+
+
 @app.delete("/api/orgs/members/{address}")
 def org_remove_member(address: str, user=Depends(verify_firebase_user)):
     """Take a person out: the login stops, the address is freed, the mail goes with them."""
