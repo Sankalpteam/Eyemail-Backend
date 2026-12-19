@@ -3828,10 +3828,29 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
 
 @app.get("/api/billing/done")
 def billing_done(order: str = ""):
-    """Where the provider sends the person back. It says nothing about the money."""
+    """Where the provider sends the person back. It says nothing about the money.
+
+    It also does not leave them on a dead page: they are taken to the panel, which asks the
+    server whether the plan is on yet. The money is still confirmed by the webhook alone.
+    """
+    target = f"{CONNECTOR_BASE_URL}/business/admin/payments/"
     return Response(
-        content=("<h1>Thank you</h1><p>The plan is switched on when the payment is confirmed, "
-                 "which usually takes a few seconds. Close this and reopen the mailbox.</p>"),
+        content=(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" />"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />"
+            "<meta name=\"robots\" content=\"noindex\" /><title>Payment received — Eyemail</title>"
+            "<style>body{margin:0;background:#eef1f4;color:#101a2b;font:15px/1.6 system-ui,sans-serif;"
+            "display:flex;align-items:center;justify-content:center;min-height:100vh}"
+            ".b{background:#fff;border:1px solid #e2e8ee;border-radius:16px;padding:28px 30px;max-width:420px;text-align:center}"
+            "a{display:inline-block;margin-top:14px;background:#1857b8;color:#fff;text-decoration:none;"
+            "padding:11px 18px;border-radius:10px;font-weight:600}</style></head><body><div class=\"b\">"
+            "<h1 style=\"font-size:20px;margin:0 0 6px\">Payment received</h1>"
+            "<p style=\"margin:0;color:#4a5a6a\">The plan is switched on the moment the provider confirms it, "
+            "which usually takes a few seconds.</p>"
+            f"<a href=\"{target}\">Back to the panel</a></div>"
+            f"<script>setTimeout(function(){{location.replace(\"{target}\");}}, 2500);</script>"
+            "</body></html>"
+        ),
         media_type="text/html",
     )
 
