@@ -1880,6 +1880,123 @@ def admin_abuse(user=Depends(verify_firebase_user)):
     return {"accounts": rows[:200]}
 
 
+class GroupRequest(BaseModel):
+    address: str = ""
+    members: list[str] = []
+
+
+def _group_lookup(address: str):
+    """The people behind a group address, or an empty list."""
+    address = (address or "").strip().lower()
+    if "@" not in address:
+        return []
+    domain = address.split("@")[-1]
+    stored = rtdb.reference(f"orgs/{rtdb_safe_key(domain)}/groups/{_group_key(address)}").get()
+    if not isinstance(stored, dict):
+        return []
+    return [m for m in (stored.get("members") or []) if isinstance(m, str) and "@" in m]
+
+
+def _fan_out_group(group_address: str, members: list, data: dict, sender_email: str,
+                   sender_name: str, subject: str, body: str) -> None:
+    """Hand one copy of the mail to each person in the group.
+
+    Each copy goes through the same inbound road, so the duplicate check, the storage
+    counter, the spam score and the notification all behave exactly as they do for mail
+    sent to one person.
+    """
+    for member in members:
+        try:
+            requests.post(
+                f"{CONNECTOR_BASE_URL}/webhook/inbound",
+                headers={"X-Webhook-Secret": WEBHOOK_SECRET, "Content-Type": "application/json"},
+                json={
+                    "from": sender_email,
+                    "to": member,
+                    "subject": subject,
+                    "text": body,
+                    "raw": data.get("raw", ""),
+                    "messageId": f"{data.get('messageId', '')}|{member}",
+                },
+                timeout=15,
+            )
+        except Exception as error:
+            print(f"[group] could not deliver {group_address} to {member}: {error}", flush=True)
+
+
+def _group_key(address: str) -> str:
+    return rtdb_safe_key((address or "").strip().lower())
+
+
+@app.get("/api/orgs/groups")
+def org_list_groups(user=Depends(verify_firebase_user)):
+    """The addresses that reach a team, and who is in each one."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org:
+        raise HTTPException(status_code=404, detail="This account has no company.")
+    stored = _org_ref(str(org.get("domain")), "groups").get() or {}
+    rows = []
+    if isinstance(stored, dict):
+        for _key, item in stored.items():
+            if not isinstance(item, dict) or not item.get("address"):
+                continue
+            rows.append({
+                "address": item.get("address", ""),
+                "members": [m for m in (item.get("members") or []) if isinstance(m, str)],
+                "createdAt": item.get("createdAt", ""),
+            })
+    rows.sort(key=lambda r: r["address"])
+    return {"domain": org.get("domain"), "groups": rows, "total": len(rows)}
+
+
+@app.post("/api/orgs/groups")
+def org_add_group(payload: GroupRequest, user=Depends(verify_firebase_user)):
+    """Make one address that delivers to everyone in it.
+
+    A group is not a mailbox: it holds no mail of its own. Each person gets their own copy,
+    so the pool still counts per person, and nobody can read anyone else's copy.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can make a group.")
+    domain = str(org.get("domain") or "")
+    local = (payload.address or "").strip().lower().split("@")[0]
+    if not local or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,40}", local):
+        raise HTTPException(status_code=400, detail="Use letters, numbers, dots and dashes for the group name.")
+    address = f"{local}@{domain}"
+    if _address_index_get(address):
+        raise HTTPException(status_code=409, detail="That address is already a mailbox.")
+
+    wanted = []
+    for raw in payload.members or []:
+        member = str(raw or "").strip().lower()
+        if "@" not in member:
+            member = f"{member}@{domain}"
+        if member.endswith(f"@{domain}") and _address_index_get(member):
+            wanted.append(member)
+    if not wanted:
+        raise HTTPException(status_code=400, detail="A group needs at least one person who already has a mailbox.")
+
+    _org_ref(domain, f"groups/{_group_key(address)}").set({
+        "address": address,
+        "members": sorted(set(wanted)),
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"status": "made", "address": address, "members": sorted(set(wanted))}
+
+
+@app.delete("/api/orgs/groups/{address}")
+def org_remove_group(address: str, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can remove a group.")
+    _org_ref(str(org.get("domain")), f"groups/{_group_key(address)}").delete()
+    return {"status": "removed", "address": address}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
@@ -2760,6 +2877,14 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         truncated = True
 
     indexed_uid = _address_index_get(to_email) if to_email else None
+
+    # A group is one address for a team. Every person in it gets their own copy, so the
+    # pool and each person's share stay true, and no one sees another's copy.
+    if to_email and not indexed_uid:
+        group = _group_lookup(to_email)
+        if group:
+            _fan_out_group(to_email, group, data, sender_email, sender_name, subject, body)
+            return {"status": "group", "to": to_email, "delivered": len(group)}
 
     if not to_email or (not indexed_uid and not to_email.endswith(f"@{DOMAIN_NAME}")):
         raise HTTPException(status_code=400, detail="Invalid recipient domain")
