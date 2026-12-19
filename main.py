@@ -2061,6 +2061,79 @@ def org_remove_group(address: str, user=Depends(verify_firebase_user)):
     return {"status": "removed", "address": address}
 
 
+class BlockRequest(BaseModel):
+    value: str = ""
+
+
+def _block_entries(domain: str) -> dict:
+    stored = _org_ref(domain, "blocked").get() or {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def _blocked_reason(domain: str, sender_email: str) -> str:
+    """Why this sender is not allowed in, or an empty string.
+
+    Two kinds: one address, or a whole domain. A domain also covers every address under it,
+    which is what an owner means when they block a sender's company.
+    """
+    sender = (sender_email or "").strip().lower()
+    if "@" not in sender:
+        return ""
+    entries = _block_entries(domain)
+    if sender in entries:
+        return f"{sender} is blocked by this company."
+    sender_domain = sender.split("@")[-1]
+    if sender_domain in entries:
+        return f"{sender_domain} is blocked by this company."
+    return ""
+
+
+@app.get("/api/orgs/blocklist")
+def org_list_blocked(user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org:
+        raise HTTPException(status_code=404, detail="This account has no company.")
+    entries = _block_entries(str(org.get("domain")))
+    rows = []
+    for key, item in entries.items():
+        if not isinstance(item, dict):
+            continue
+        rows.append({"value": item.get("value", key), "kind": item.get("kind", "address"),
+                     "createdAt": item.get("createdAt", "")})
+    rows.sort(key=lambda r: r["value"])
+    return {"domain": org.get("domain"), "blocked": rows, "total": len(rows)}
+
+
+@app.post("/api/orgs/blocklist")
+def org_add_blocked(payload: BlockRequest, user=Depends(verify_firebase_user)):
+    """Stop mail from one sender, or from a whole company, before it reaches anyone."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can block a sender.")
+    value = (payload.value or "").strip().lower().lstrip("@")
+    if not value or "@" not in value and "." not in value:
+        raise HTTPException(status_code=400, detail="Give an address like ravi@example.com, or a domain like example.com.")
+    if "@" in value and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
+        raise HTTPException(status_code=400, detail="That is not an address.")
+    kind = "address" if "@" in value else "domain"
+    _org_ref(str(org.get("domain")), f"blocked/{rtdb_safe_key(value)}").set({
+        "value": value, "kind": kind, "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"status": "blocked", "value": value, "kind": kind}
+
+
+@app.delete("/api/orgs/blocklist/{value}")
+def org_remove_blocked(value: str, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can change this list.")
+    _org_ref(str(org.get("domain")), f"blocked/{rtdb_safe_key(value)}").delete()
+    return {"status": "allowed", "value": value}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
@@ -2996,6 +3069,12 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
 
     target_user_ref = rtdb.reference(root_path(target_uid))
     target_profile = read_profile(target_uid) or {}
+    company_for_block = str((target_profile or {}).get("orgDomain") or "")
+    if company_for_block:
+        why = _blocked_reason(company_for_block, sender_email)
+        if why:
+            raise HTTPException(status_code=403, detail=why)
+
     if str(target_profile.get("status") or "").lower() == "suspended" or target_profile.get("incoming") is False:
         raise HTTPException(status_code=403, detail=f"Mailbox {to_email} is not taking mail right now.")
 
