@@ -2199,6 +2199,72 @@ def org_member_activity(address: str, user=Depends(verify_firebase_user)):
     }
 
 
+class AliasRequest(BaseModel):
+    alias: str = ""
+
+
+@app.get("/api/orgs/members/{address}/aliases")
+def org_list_aliases(address: str, user=Depends(verify_firebase_user)):
+    """The second names one person answers to, on the company's own domain."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    address = (address or "").strip().lower()
+    if not isinstance(_org_ref(str(org.get("domain")), f"members/{rtdb_safe_key(address)}").get(), dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+    stored = own_ref(address, "aliases").get() or {}
+    rows = []
+    if isinstance(stored, dict):
+        for _key, item in stored.items():
+            if isinstance(item, dict) and item.get("address"):
+                rows.append({"address": item.get("address"), "createdAt": item.get("createdAt", "")})
+    rows.sort(key=lambda r: r["address"])
+    return {"address": address, "aliases": rows, "total": len(rows)}
+
+
+@app.post("/api/orgs/members/{address}/aliases")
+def org_add_alias(address: str, payload: AliasRequest, user=Depends(verify_firebase_user)):
+    """Give one person a second address. It delivers to them, and never to anyone else."""
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can add an alias.")
+    domain = str(org.get("domain") or "")
+    address = (address or "").strip().lower()
+    member = _org_ref(domain, f"members/{rtdb_safe_key(address)}").get()
+    if not isinstance(member, dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+
+    local = (payload.alias or "").strip().lower().split("@")[0]
+    if not local or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,40}", local):
+        raise HTTPException(status_code=400, detail="Use letters, numbers, dots and dashes for the second name.")
+    alias = f"{local}@{domain}"
+    if alias == address:
+        raise HTTPException(status_code=400, detail="That is already their address.")
+    if _address_index_get(alias):
+        raise HTTPException(status_code=409, detail="That address is already taken.")
+
+    own_ref(address, f"aliases/{rtdb_safe_key(alias)}").set({
+        "address": alias, "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+    _address_index_set(alias, address, kind="alias", domain=domain)
+    return {"status": "added", "alias": alias, "for": address}
+
+
+@app.delete("/api/orgs/members/{address}/aliases/{alias}")
+def org_remove_alias(address: str, alias: str, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can remove an alias.")
+    address = (address or "").strip().lower()
+    alias = (alias or "").strip().lower()
+    own_ref(address, f"aliases/{rtdb_safe_key(alias)}").delete()
+    _address_index_release(alias)
+    return {"status": "removed", "alias": alias}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
