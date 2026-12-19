@@ -24,6 +24,7 @@ BASE = "https://api.cashfree.com/pg" if ENV == "production" else "https://sandbo
 PLAN_PRICES = {
     "basic": 49,
     "business": 99,
+    "extra": 19,   # one more gigabyte, on top of any plan
 }
 PLAN_DAYS = 30
 

@@ -4588,6 +4588,7 @@ from payments import cashfree as billing
 
 class BillingOrderRequest(BaseModel):
     plan: str = "basic"
+    quantity: int = 0   # only used for extra space, sold by the gigabyte
 
 
 def _billing_plan_from_amount(amount: float) -> str:
@@ -4651,6 +4652,14 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
     plan = str(payload.plan or "").lower()
     if plan not in billing.PLAN_PRICES:
         raise HTTPException(status_code=400, detail="That plan is not on sale.")
+    # Extra space is sold by the gigabyte, so the person says how many and the amount follows.
+    quantity = int(getattr(payload, "quantity", 0) or 0)
+    if plan == "extra":
+        if quantity < 1 or quantity > 50:
+            raise HTTPException(status_code=400, detail="Say how many gigabytes, between 1 and 50.")
+    else:
+        quantity = 1
+    amount = billing.PLAN_PRICES[plan] * quantity
     if not billing.configured():
         raise HTTPException(status_code=503, detail="Payments are not switched on yet.")
 
@@ -4659,7 +4668,7 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
     try:
         order = billing.create_order(
             order_id=order_id,
-            amount=billing.PLAN_PRICES[plan],
+            amount=amount,
             customer_id=uid,
             email=str(profile.get("email") or ""),
             phone=str(profile.get("mobile") or ""),
@@ -4675,13 +4684,15 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_fireb
     rtdb.reference(f"billing_orders/{order_id}").set({
         "uid": uid,
         "plan": plan,
-        "amount": billing.PLAN_PRICES[plan],
+        "quantity": quantity,
+        "amount": amount,
         "createdAt": datetime.now(timezone.utc).isoformat(),
         "status": "created",
     })
     return {
         "orderId": order_id,
-        "amount": billing.PLAN_PRICES[plan],
+        "amount": amount,
+        "quantity": quantity,
         "sessionId": order.get("payment_session_id", ""),
         "env": billing.ENV,
     }
@@ -4751,6 +4762,24 @@ async def cashfree_webhook(request: Request):
     now = datetime.now(timezone.utc)
     ends = (now + timedelta(days=billing.PLAN_DAYS)).isoformat()
     current = read_profile(uid)
+
+    if plan == "extra":
+        # Space only. The plan and the day it ends are left exactly as they were.
+        quantity = int(stored.get("quantity", 1) or 1)
+        added = quantity * 1024 * 1024 * 1024
+        if current:
+            current["extraBytes"] = int(current.get("extraBytes", 0) or 0) + added
+            current["storageLimitBytes"] = int(current.get("storageLimitBytes", 0) or 0) + added
+            write_profile(uid, current)
+        company_extra = str((current or {}).get("orgDomain") or "")
+        if company_extra:
+            _org_ref(company_extra, "storage/limitBytes").transaction(
+                lambda now_limit: int(now_limit or 0) + added
+            )
+        rtdb.reference(f"billing_orders/{order_id}").update({
+            "status": "paid", "paidAt": now.isoformat(), "granted": f"{quantity} GB added",
+        })
+        return {"status": "granted", "plan": "extra", "quantity": quantity}
     if current:
         current["plan"] = plan
         current["planEndsAt"] = ends
