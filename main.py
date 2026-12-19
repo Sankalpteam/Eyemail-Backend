@@ -293,6 +293,32 @@ def push_path(uid: str, tail: str = "") -> str:
     return f"{profile_path(uid)}/push" + (f"/{tail}" if tail else "")
 
 
+def _log_activity(uid: str, kind: str, detail: str = "") -> None:
+    """One line about what happened in this mailbox, kept short and never the content.
+
+    A kind and a time only: who it was with is the detail, and a subject or a body is never
+    written here, so an owner can see activity without reading anyone's mail.
+    """
+    try:
+        today = datetime.now(timezone.utc).date().isoformat()
+        ref = own_ref(uid, "activity")
+        stamp = datetime.now(timezone.utc).isoformat()
+        ref.child("recent").push({"kind": kind, "detail": (detail or "")[:120], "at": stamp})
+        counters = ref.child(f"days/{today}").get() or {}
+        if not isinstance(counters, dict):
+            counters = {}
+        counters[kind] = int(counters.get(kind, 0) or 0) + 1
+        counters["last"] = stamp
+        ref.child(f"days/{today}").set(counters)
+        # Keep the tail small: a mailbox can be busy for years.
+        recent = ref.child("recent").get() or {}
+        if isinstance(recent, dict) and len(recent) > 60:
+            for key in sorted(recent.keys())[:len(recent) - 60]:
+                ref.child(f"recent/{key}").delete()
+    except Exception as error:
+        print(f"[activity] not recorded for {uid}: {error}", flush=True)
+
+
 def usage_path(uid: str, tail: str = "") -> str:
     """Daily counts and rate counters belong to the person they count."""
     return f"{profile_path(uid)}/usage" + (f"/{tail}" if tail else "")
@@ -1063,6 +1089,7 @@ def verify_login_otp(payload: VerifyLoginOtpRequest, user=Depends(verify_firebas
 
     otp_ref.delete()
     rtdb.reference(own_path(uid, "profile/lastLoginAt")).set(datetime.now(timezone.utc).isoformat())
+    _log_activity(uid, "signIn", "")
     return {"status": "verified"}
 
 
@@ -2134,6 +2161,44 @@ def org_remove_blocked(value: str, user=Depends(verify_firebase_user)):
     return {"status": "allowed", "value": value}
 
 
+@app.get("/api/orgs/members/{address}/activity")
+def org_member_activity(address: str, user=Depends(verify_firebase_user)):
+    """What happened in one mailbox: counts and times, never a subject or a body.
+
+    The owner runs the company, so they may see that a mailbox is busy or quiet. They may
+    not see what was said, and nothing here can carry a word of it.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    address = (address or "").strip().lower()
+    member = _org_ref(str(org.get("domain")), f"members/{rtdb_safe_key(address)}").get()
+    if not isinstance(member, dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+
+    days = own_ref(address, "activity/days").get() or {}
+    recent = own_ref(address, "activity/recent").get() or {}
+    if not isinstance(days, dict):
+        days = {}
+    if not isinstance(recent, dict):
+        recent = {}
+    events = []
+    if isinstance(recent, dict):
+        for _key, item in recent.items():
+            if isinstance(item, dict):
+                events.append({"kind": item.get("kind", ""), "detail": item.get("detail", ""), "at": item.get("at", "")})
+    events.sort(key=lambda e: str(e.get("at") or ""), reverse=True)
+    today = datetime.now(timezone.utc).date().isoformat()
+    return {
+        "address": address,
+        "today": days.get(today, {}) if isinstance(days, dict) else {},
+        "days": days if isinstance(days, dict) else {},
+        "recent": events[:30],
+        "lastSignIn": (read_profile(address) or {}).get("lastLoginAt", ""),
+    }
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
@@ -2699,6 +2764,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
 
         store_message(uid, "sent", True, to_email)
         user_ref.update({"storageUsedBytes": current_used + msg_size})
+        _log_activity(uid, "sent", to_email)
 
         return {"status": "sent", "delivery": "internal", "to": to_email,
                 "cc": cc_list,
@@ -3109,6 +3175,7 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         **({"truncated": True} if truncated else {}),
     })
     target_user_ref.update({"storageUsedBytes": target_used + msg_size})
+    _log_activity(target_uid, "received", sender_email)
     # The company pool is the owner's number, and every mail to a company address counts in it.
     _company = str((target_profile or {}).get("orgDomain") or "")
     if _company:
