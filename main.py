@@ -2449,6 +2449,133 @@ def empty_trash(user=Depends(verify_firebase_user)):
 # ==============================================================================
 # 6. CLOUDFLARE INBOUND EMAIL WEBHOOK (External Gmail/Yahoo -> Firestore Inbox)
 # ==============================================================================
+class SesNotification(BaseModel):
+    """What Amazon sends when a message reaches the bucket.
+
+    Two shapes arrive in practice: the SNS wrapper (a JSON string in "Message") and the
+    plain receipt event. Both are accepted, so a rule can be changed without breaking this.
+    """
+    Type: str = ""
+    Message: str = ""
+    receipt: dict = {}
+    mail: dict = {}
+
+
+@app.post("/webhook/ses")
+async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(None)):
+    """Mail that arrived at a customer's own domain, on its way into the mailbox.
+
+    Amazon puts the raw message in a bucket and tells us where. We read it, work out the
+    person it is for, and hand it to the same place the other road hands its mail, so there
+    is one path into a mailbox, not two.
+    """
+    incoming_secret = str(x_eyemail_secret or "").strip()
+    expected = os.environ.get("SES_WEBHOOK_SECRET", "") or WEBHOOK_SECRET
+    if not expected or not incoming_secret or not secrets.compare_digest(incoming_secret, expected):
+        raise HTTPException(status_code=403, detail="Unauthorized.")
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="The notification must be JSON.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="The notification must be a JSON object.")
+
+    event = body
+    if body.get("Type") in ("Notification", "SubscriptionConfirmation") and body.get("Message"):
+        if body["Type"] == "SubscriptionConfirmation":
+            return {"status": "confirmed"}
+        try:
+            event = _json.loads(body["Message"])
+        except Exception:
+            raise HTTPException(status_code=400, detail="The message inside the notification is not JSON.")
+
+    receipt = event.get("receipt") or {}
+    mail = event.get("mail") or {}
+    action = receipt.get("action") or {}
+    bucket = action.get("bucketName") or ""
+    key = action.get("objectKey") or ""
+    recipients = receipt.get("recipients") or mail.get("destination") or []
+    if isinstance(recipients, str):
+        recipients = [recipients]
+    if not recipients:
+        raise HTTPException(status_code=400, detail="The notification names no recipient.")
+
+    raw_text = ""
+    if bucket and key:
+        try:
+            import boto3  # only needed when the bucket road is used
+            s3 = boto3.client(
+                "s3",
+                region_name=os.environ.get("AWS_REGION", "").strip() or None,
+                aws_access_key_id=os.environ.get("AWS_ACCESS_KEY_ID", "").strip() or None,
+                aws_secret_access_key=os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip() or None,
+            )
+            raw_text = s3.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8", "replace")
+        except Exception as error:
+            print(f"[ses] could not read s3://{bucket}/{key}: {error}", flush=True)
+            raise HTTPException(status_code=503, detail="The message could not be read from the bucket.")
+
+    # A message body can also be handed to us directly, which makes a test possible.
+    if not raw_text:
+        raw_text = str(event.get("raw") or event.get("content") or "")
+
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="There was no message to read.")
+
+    msg = Parser(policy=policy.default).parsestr(raw_text)
+    from_name, from_addr = parseaddr(msg.get("From", ""))
+    subject = _decode_words(msg.get("Subject", "") or "(No Subject)")
+
+    text_body, html_body = "", ""
+    if msg.is_multipart():
+        for part in msg.walk():
+            kind = part.get_content_type()
+            if part.get_content_maintype() == "multipart":
+                continue
+            try:
+                content = part.get_content()
+            except Exception:
+                continue
+            if kind == "text/plain" and not text_body:
+                text_body = content
+            elif kind == "text/html" and not html_body:
+                html_body = content
+    else:
+        try:
+            text_body = msg.get_content()
+        except Exception:
+            text_body = ""
+
+    delivered = 0
+    for recipient in recipients:
+        _, to_addr = parseaddr(str(recipient))
+        to_addr = (to_addr or str(recipient)).strip().lower()
+        if "@" not in to_addr:
+            continue
+        try:
+            answer = requests.post(
+                f"{CONNECTOR_BASE_URL}/webhook/inbound",
+                headers={"X-Webhook-Secret": WEBHOOK_SECRET, "Content-Type": "application/json"},
+                json={
+                    "from": (from_addr or "").strip().lower(),
+                    "to": to_addr,
+                    "subject": subject,
+                    "text": text_body,
+                    "raw": raw_text,
+                },
+                timeout=20,
+            )
+            if answer.status_code >= 300:
+                print(f"[ses] inbound refused {to_addr}: {answer.status_code} {answer.text[:120]}", flush=True)
+                continue
+            delivered += 1
+        except Exception as error:
+            print(f"[ses] could not hand mail for {to_addr} on: {error}", flush=True)
+
+    return {"status": "stored", "delivered": delivered}
+
+
 @app.post("/webhook/inbound")
 async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header(None)):
     """Receives incoming emails forwarded by Cloudflare Email Worker."""
