@@ -2799,6 +2799,40 @@ def org_overview(user=Depends(verify_firebase_user)):
     }
 
 
+class SignatureRequest(BaseModel):
+    text: str = ""
+
+
+@app.get("/api/orgs/members/{address}/signature")
+def org_get_signature(address: str, user=Depends(verify_firebase_user)):
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    record = read_profile((address or "").strip().lower()) or {}
+    return {"address": address, "text": str(record.get("signature") or "")}
+
+
+@app.post("/api/orgs/members/{address}/signature")
+def org_set_signature(address: str, payload: SignatureRequest, user=Depends(verify_firebase_user)):
+    """The line every mail from one person ends with, written by the owner.
+
+    A company's own words belong on its own mail, and nobody has to type them again.
+    """
+    uid = user["uid"]
+    org = _org_for_uid(uid)
+    if not org or str(org.get("ownerUid") or "") != uid:
+        raise HTTPException(status_code=403, detail="Only the owner can set this.")
+    address = (address or "").strip().lower()
+    if not isinstance(_org_ref(str(org.get("domain")), f"members/{rtdb_safe_key(address)}").get(), dict):
+        raise HTTPException(status_code=404, detail="That person is not on this account.")
+    text = (payload.text or "").strip()[:600]
+    record = read_profile(address) or {}
+    record["signature"] = text
+    write_profile(address, record)
+    return {"address": address, "text": text}
+
+
 @app.get("/api/orgs/storage")
 def org_storage(user=Depends(verify_firebase_user)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
@@ -3248,6 +3282,9 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
     to_email = payload.to.strip().lower()
     subject = payload.subject.strip() or "(No Subject)"
     body = payload.body.strip()
+    signature = str((read_profile(uid) or {}).get("signature") or "").strip()
+    if signature and signature not in body:
+        body = f"{body}\n\n{signature}"
 
     if not body:
         raise HTTPException(status_code=400, detail="Email body cannot be empty")
