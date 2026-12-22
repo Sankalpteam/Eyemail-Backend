@@ -772,7 +772,7 @@ def check_username(raw_username: str):
 
 
 @app.post("/api/auth/register-mailbox")
-def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_firebase_user)):
+def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     username = validate_username_format(payload.username)
     safe_user = rtdb_safe_key(username)
@@ -951,7 +951,7 @@ def purge_old_trash(uid: str, days: int = 30, max_docs: int = 25) -> int:
 
 
 @app.get("/api/user/profile")
-def get_user_profile(user=Depends(verify_firebase_user)):
+def get_user_profile(user=Depends(verify_caller)):
     uid = user["uid"]
     purge_old_trash(uid)
     profile = read_profile(uid)
@@ -1077,7 +1077,7 @@ def public_signup(payload: PublicSignupRequest):
 # 1b. SIGNUP: VERIFY THE RECOVERY EMAIL BEFORE THE MAILBOX IS CREATED
 # ==============================================================================
 @app.post("/api/auth/send-signup-otp")
-def send_signup_otp(payload: SignupOtpRequest, user=Depends(verify_firebase_user)):
+def send_signup_otp(payload: SignupOtpRequest, user=Depends(verify_caller)):
     uid = user["uid"]
 
     if read_profile(uid):
@@ -1121,7 +1121,7 @@ def send_signup_otp(payload: SignupOtpRequest, user=Depends(verify_firebase_user
 
 
 @app.post("/api/auth/verify-signup-otp")
-def verify_signup_otp(payload: VerifySignupOtpRequest, user=Depends(verify_firebase_user)):
+def verify_signup_otp(payload: VerifySignupOtpRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     entered = payload.otp.strip()
     otp_ref = rtdb.reference(pending_path(uid, "otp"))
@@ -1157,7 +1157,7 @@ def verify_signup_otp(payload: VerifySignupOtpRequest, user=Depends(verify_fireb
 # 2. OPTIONAL LOGIN 2FA OTP (kept for later use, not required to sign in)
 # ==============================================================================
 @app.post("/api/auth/send-login-otp")
-def send_login_otp(user=Depends(verify_firebase_user)):
+def send_login_otp(user=Depends(verify_caller)):
     uid = user["uid"]
     profile = read_profile(uid)
     if not profile:
@@ -1197,7 +1197,7 @@ def send_login_otp(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/auth/verify-login-otp")
-def verify_login_otp(payload: VerifyLoginOtpRequest, user=Depends(verify_firebase_user)):
+def verify_login_otp(payload: VerifyLoginOtpRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     entered_otp = payload.otp.strip()
     otp_ref = rtdb.reference(under_user(uid, "otp/login"))
@@ -1229,7 +1229,7 @@ def verify_login_otp(payload: VerifyLoginOtpRequest, user=Depends(verify_firebas
 # 2b. SETTINGS: CHANGE THE RECOVERY EMAIL, SIGN OUT EVERYWHERE, DELETE THE ACCOUNT
 # ==============================================================================
 @app.post("/api/auth/send-recovery-otp")
-def send_recovery_otp(payload: RecoveryEmailRequest, user=Depends(verify_firebase_user)):
+def send_recovery_otp(payload: RecoveryEmailRequest, user=Depends(verify_caller)):
     """Mail a code to the new recovery address before we believe it."""
     uid = user["uid"]
     profile = read_profile(uid)
@@ -1263,7 +1263,7 @@ def send_recovery_otp(payload: RecoveryEmailRequest, user=Depends(verify_firebas
 
 
 @app.post("/api/auth/verify-recovery-otp")
-def verify_recovery_otp(payload: OtpOnlyRequest, user=Depends(verify_firebase_user)):
+def verify_recovery_otp(payload: OtpOnlyRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     ref = rtdb.reference(under_user(uid, "otp/recovery"))
     record = ref.get() or {}
@@ -1292,7 +1292,7 @@ def verify_recovery_otp(payload: OtpOnlyRequest, user=Depends(verify_firebase_us
 
 
 @app.post("/api/auth/sign-out-all")
-def sign_out_all(user=Depends(verify_firebase_user)):
+def sign_out_all(user=Depends(verify_caller)):
     """Revoke every refresh token; each device must sign in again."""
     uid = user["uid"]
     try:
@@ -1350,7 +1350,7 @@ def _release_account_extras(uid: str):
 
 
 @app.post("/api/auth/delete-account")
-def delete_account(user=Depends(verify_firebase_user)):
+def delete_account(user=Depends(verify_caller)):
     """Remove the mailbox, its mail, its address and the login. Not reversible."""
     uid = user["uid"]
     profile = read_profile(uid)
@@ -1632,7 +1632,7 @@ def _org_add_used(domain: str, address: str, size_bytes: int) -> None:
 
 
 @app.post("/api/domains/add")
-def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_firebase_user)):
+def add_business_domain(payload: AddBusinessDomainRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     profile = read_profile(uid)
     if str(profile.get("accountType") or "personal").lower() != "business":
@@ -1704,7 +1704,7 @@ class OrgMemberRequest(BaseModel):
 
 
 @app.post("/api/orgs/members")
-def org_add_member(payload: OrgMemberRequest, user=Depends(verify_firebase_user)):
+def org_add_member(payload: OrgMemberRequest, user=Depends(verify_caller)):
     """The owner adds a person. The person sets their own password, and the owner never sees it."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -1798,7 +1798,7 @@ def org_add_member(payload: OrgMemberRequest, user=Depends(verify_firebase_user)
 
 
 @app.get("/api/orgs/members")
-def org_list_members(user=Depends(verify_firebase_user)):
+def org_list_members(user=Depends(verify_caller)):
     """The people on this company, as the owner sees them. No password is anywhere here."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -1828,7 +1828,7 @@ class MemberStateRequest(BaseModel):
 
 
 @app.post("/api/orgs/members/{address}/state")
-def org_set_member_state(address: str, payload: MemberStateRequest, user=Depends(verify_firebase_user)):
+def org_set_member_state(address: str, payload: MemberStateRequest, user=Depends(verify_caller)):
     """Stop a mailbox, or let it work again, without deleting anything.
 
     A suspended mailbox keeps its mail and its address; it just cannot send, and its owner
@@ -1877,7 +1877,7 @@ def org_set_member_state(address: str, payload: MemberStateRequest, user=Depends
 
 
 @app.post("/api/orgs/members/{address}/reset")
-def org_send_password_reset(address: str, user=Depends(verify_firebase_user)):
+def org_send_password_reset(address: str, user=Depends(verify_caller)):
     """Send the person a link to set their own password.
 
     The owner asks; the link goes to the person, never to the owner, so a password still
@@ -1922,7 +1922,7 @@ def org_send_password_reset(address: str, user=Depends(verify_firebase_user)):
 
 
 @app.delete("/api/orgs/members/{address}")
-def org_remove_member(address: str, user=Depends(verify_firebase_user)):
+def org_remove_member(address: str, user=Depends(verify_caller)):
     """Take a person out: the login stops, the address is freed, the mail goes with them."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -2058,7 +2058,7 @@ def admin_signup(payload: AdminSignupRequest):
 
 
 @app.post("/api/admin/enable")
-def admin_enable(user=Depends(verify_firebase_user)):
+def admin_enable(user=Depends(verify_caller)):
     """Turn the panel on for the account that is already signed in.
 
     No second login is made and no mailbox is touched: the person signs in with their own
@@ -2095,7 +2095,7 @@ def admin_enable(user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/admin/whoami")
-def admin_whoami(user=Depends(verify_firebase_user)):
+def admin_whoami(user=Depends(verify_caller)):
     """Whether this account may see the admin door. Says no rather than failing loudly."""
     try:
         scope = _admin_scope(user)
@@ -2105,7 +2105,7 @@ def admin_whoami(user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/admin/accounts")
-def admin_accounts(user=Depends(verify_firebase_user)):
+def admin_accounts(user=Depends(verify_caller)):
     scope = _admin_scope(user)
     users = rtdb.reference("users").get() or {}
     rows = []
@@ -2125,7 +2125,7 @@ def admin_accounts(user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/admin/domains")
-def admin_domains(user=Depends(verify_firebase_user)):
+def admin_domains(user=Depends(verify_caller)):
     scope = _admin_scope(user)
     rows = []
     for key, entry in (rtdb.reference("domains").get() or {}).items():
@@ -2146,7 +2146,7 @@ def admin_domains(user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/admin/space")
-def admin_space(user=Depends(verify_firebase_user)):
+def admin_space(user=Depends(verify_caller)):
     scope = _admin_scope(user)
     users = rtdb.reference("users").get() or {}
     rows = []
@@ -2165,7 +2165,7 @@ def admin_space(user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/admin/payments")
-def admin_payments(user=Depends(verify_firebase_user)):
+def admin_payments(user=Depends(verify_caller)):
     scope = _admin_scope(user)
     rows = []
     for order_id, order in (rtdb.reference("billing_orders").get() or {}).items():
@@ -2189,7 +2189,7 @@ def admin_payments(user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/admin/abuse")
-def admin_abuse(user=Depends(verify_firebase_user)):
+def admin_abuse(user=Depends(verify_caller)):
     scope = _admin_scope(user)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     users = rtdb.reference("users").get() or {}
@@ -2260,7 +2260,7 @@ def _group_key(address: str) -> str:
 
 
 @app.get("/api/orgs/groups")
-def org_list_groups(user=Depends(verify_firebase_user)):
+def org_list_groups(user=Depends(verify_caller)):
     """The addresses that reach a team, and who is in each one."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -2282,7 +2282,7 @@ def org_list_groups(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/orgs/groups")
-def org_add_group(payload: GroupRequest, user=Depends(verify_firebase_user)):
+def org_add_group(payload: GroupRequest, user=Depends(verify_caller)):
     """Make one address that delivers to everyone in it.
 
     A group is not a mailbox: it holds no mail of its own. Each person gets their own copy,
@@ -2319,7 +2319,7 @@ def org_add_group(payload: GroupRequest, user=Depends(verify_firebase_user)):
 
 
 @app.delete("/api/orgs/groups/{address}")
-def org_remove_group(address: str, user=Depends(verify_firebase_user)):
+def org_remove_group(address: str, user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org or str(org.get("ownerUid") or "") != uid:
@@ -2356,7 +2356,7 @@ def _blocked_reason(domain: str, sender_email: str) -> str:
 
 
 @app.get("/api/orgs/blocklist")
-def org_list_blocked(user=Depends(verify_firebase_user)):
+def org_list_blocked(user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org:
@@ -2373,7 +2373,7 @@ def org_list_blocked(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/orgs/blocklist")
-def org_add_blocked(payload: BlockRequest, user=Depends(verify_firebase_user)):
+def org_add_blocked(payload: BlockRequest, user=Depends(verify_caller)):
     """Stop mail from one sender, or from a whole company, before it reaches anyone."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -2392,7 +2392,7 @@ def org_add_blocked(payload: BlockRequest, user=Depends(verify_firebase_user)):
 
 
 @app.delete("/api/orgs/blocklist/{value}")
-def org_remove_blocked(value: str, user=Depends(verify_firebase_user)):
+def org_remove_blocked(value: str, user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org or str(org.get("ownerUid") or "") != uid:
@@ -2402,7 +2402,7 @@ def org_remove_blocked(value: str, user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/orgs/members/{address}/activity")
-def org_member_activity(address: str, user=Depends(verify_firebase_user)):
+def org_member_activity(address: str, user=Depends(verify_caller)):
     """What happened in one mailbox: counts and times, never a subject or a body.
 
     The owner runs the company, so they may see that a mailbox is busy or quiet. They may
@@ -2444,7 +2444,7 @@ class AliasRequest(BaseModel):
 
 
 @app.get("/api/orgs/members/{address}/aliases")
-def org_list_aliases(address: str, user=Depends(verify_firebase_user)):
+def org_list_aliases(address: str, user=Depends(verify_caller)):
     """The second names one person answers to, on the company's own domain."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -2464,7 +2464,7 @@ def org_list_aliases(address: str, user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/orgs/members/{address}/aliases")
-def org_add_alias(address: str, payload: AliasRequest, user=Depends(verify_firebase_user)):
+def org_add_alias(address: str, payload: AliasRequest, user=Depends(verify_caller)):
     """Give one person a second address. It delivers to them, and never to anyone else."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -2493,7 +2493,7 @@ def org_add_alias(address: str, payload: AliasRequest, user=Depends(verify_fireb
 
 
 @app.delete("/api/orgs/members/{address}/aliases/{alias}")
-def org_remove_alias(address: str, alias: str, user=Depends(verify_firebase_user)):
+def org_remove_alias(address: str, alias: str, user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org or str(org.get("ownerUid") or "") != uid:
@@ -2512,7 +2512,7 @@ class VacationRequest(BaseModel):
 
 
 @app.post("/api/orgs/members/{address}/vacation")
-def org_set_vacation(address: str, payload: VacationRequest, user=Depends(verify_firebase_user)):
+def org_set_vacation(address: str, payload: VacationRequest, user=Depends(verify_caller)):
     """An out of office reply, set for one person by the owner.
 
     It answers once to each sender per day, and never answers a machine, so two mailboxes
@@ -2539,7 +2539,7 @@ def org_set_vacation(address: str, payload: VacationRequest, user=Depends(verify
 
 
 @app.get("/api/orgs/members/{address}/vacation")
-def org_get_vacation(address: str, user=Depends(verify_firebase_user)):
+def org_get_vacation(address: str, user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org or str(org.get("ownerUid") or "") != uid:
@@ -2555,7 +2555,7 @@ class PolicyRequest(BaseModel):
 
 
 @app.post("/api/orgs/members/{address}/policy")
-def org_set_policy(address: str, payload: PolicyRequest, user=Depends(verify_firebase_user)):
+def org_set_policy(address: str, payload: PolicyRequest, user=Depends(verify_caller)):
     """What one person is allowed to do with their mail, set by the owner.
 
     Two things, and both are about sending: who they may write to, and how many outside
@@ -2589,7 +2589,7 @@ def org_set_policy(address: str, payload: PolicyRequest, user=Depends(verify_fir
 
 
 @app.get("/api/orgs/members/{address}/policy")
-def org_get_policy(address: str, user=Depends(verify_firebase_user)):
+def org_get_policy(address: str, user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org or str(org.get("ownerUid") or "") != uid:
@@ -2611,7 +2611,7 @@ class SecurityRequest(BaseModel):
 
 
 @app.get("/api/orgs/security")
-def org_get_security(user=Depends(verify_firebase_user)):
+def org_get_security(user=Depends(verify_caller)):
     """The rules this company sets for its people's passwords and sign in."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -2630,7 +2630,7 @@ def org_get_security(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/orgs/security")
-def org_set_security(payload: SecurityRequest, user=Depends(verify_firebase_user)):
+def org_set_security(payload: SecurityRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org or str(org.get("ownerUid") or "") != uid:
@@ -2736,7 +2736,7 @@ class ImportRequest(BaseModel):
 
 
 @app.post("/api/orgs/members/import")
-def org_import_members(payload: ImportRequest, user=Depends(verify_firebase_user)):
+def org_import_members(payload: ImportRequest, user=Depends(verify_caller)):
     """Make many mailboxes from a list, in one go.
 
     Each name goes through the same checks as one made by hand: the plan must be paid, the
@@ -2815,7 +2815,7 @@ class CatchAllRequest(BaseModel):
 
 
 @app.get("/api/orgs/catchall")
-def org_get_catchall(user=Depends(verify_firebase_user)):
+def org_get_catchall(user=Depends(verify_caller)):
     """The mailbox that takes mail sent to a name that does not exist."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -2826,7 +2826,7 @@ def org_get_catchall(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/orgs/catchall")
-def org_set_catchall(payload: CatchAllRequest, user=Depends(verify_firebase_user)):
+def org_set_catchall(payload: CatchAllRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org or str(org.get("ownerUid") or "") != uid:
@@ -2845,7 +2845,7 @@ def org_set_catchall(payload: CatchAllRequest, user=Depends(verify_firebase_user
 
 
 @app.get("/api/orgs/overview")
-def org_overview(user=Depends(verify_firebase_user)):
+def org_overview(user=Depends(verify_caller)):
     """One screen for the owner: how many people, how much space, and how the week went.
 
     Counts and days only. Nothing here can read a subject or a body, and an employee is not
@@ -2905,7 +2905,7 @@ class SignatureRequest(BaseModel):
 
 
 @app.get("/api/orgs/members/{address}/signature")
-def org_get_signature(address: str, user=Depends(verify_firebase_user)):
+def org_get_signature(address: str, user=Depends(verify_caller)):
     uid = user["uid"]
     org = _org_for_uid(uid)
     if not org or str(org.get("ownerUid") or "") != uid:
@@ -2915,7 +2915,7 @@ def org_get_signature(address: str, user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/orgs/members/{address}/signature")
-def org_set_signature(address: str, payload: SignatureRequest, user=Depends(verify_firebase_user)):
+def org_set_signature(address: str, payload: SignatureRequest, user=Depends(verify_caller)):
     """The line every mail from one person ends with, written by the owner.
 
     A company's own words belong on its own mail, and nobody has to type them again.
@@ -2935,7 +2935,7 @@ def org_set_signature(address: str, payload: SignatureRequest, user=Depends(veri
 
 
 @app.get("/api/orgs/storage")
-def org_storage(user=Depends(verify_firebase_user)):
+def org_storage(user=Depends(verify_caller)):
     """The company's one space, and each person's share of it. The owner's screen reads this."""
     uid = user["uid"]
     org = _org_for_uid(uid)
@@ -2975,7 +2975,7 @@ def org_storage(user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/domains")
-def list_domains(user=Depends(verify_firebase_user)):
+def list_domains(user=Depends(verify_caller)):
     """Every domain this account has added, with its records and its state.
 
     Without this the screen opened empty every time, so a domain added yesterday looked
@@ -3043,7 +3043,7 @@ class RemoveDomainRequest(BaseModel):
 
 
 @app.post("/api/domains/remove")
-def remove_business_domain(payload: RemoveDomainRequest, user=Depends(verify_firebase_user)):
+def remove_business_domain(payload: RemoveDomainRequest, user=Depends(verify_caller)):
     """Give a domain back, so it can be added again by anyone.
 
     Both records go: the copy inside the account, and the one line at the top that says who
@@ -3091,7 +3091,7 @@ def dns_lookup(kind: str, name: str) -> list:
 
 
 @app.post("/api/domains/check")
-def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_firebase_user)):
+def check_business_domain(payload: DomainCheckRequest, user=Depends(verify_caller)):
     """Look the domain up for real, and say which record is still missing.
 
     Until this existed a domain could be added and never became verified, so the records
@@ -3239,7 +3239,7 @@ def _address_index_release(uid: str) -> int:
 
 
 @app.get("/api/addresses")
-def list_addresses(user=Depends(verify_firebase_user)):
+def list_addresses(user=Depends(verify_caller)):
     """Every address this account can send as and receive on."""
     uid = user["uid"]
     stored = own_ref(uid, "addresses").get() or {}
@@ -3261,7 +3261,7 @@ def list_addresses(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/addresses/add")
-def add_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
+def add_address(payload: AddressRequest, user=Depends(verify_caller)):
     """An address on a domain this account has verified, or an alias on our own domain."""
     uid = user["uid"]
     address = payload.address.strip().lower()
@@ -3306,7 +3306,7 @@ def add_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/addresses/remove")
-def remove_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
+def remove_address(payload: AddressRequest, user=Depends(verify_caller)):
     """Give one address back. The main address cannot be removed, only the account."""
     uid = user["uid"]
     address = payload.address.strip().lower()
@@ -3324,7 +3324,7 @@ def remove_address(payload: AddressRequest, user=Depends(verify_firebase_user)):
 # 5. SEND EMAIL (Firestore Emails + Realtime DB Quota & Routing)
 # ==============================================================================
 @app.post("/api/send-email")
-def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
+def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     user_ref = rtdb.reference(root_path(uid))
     user_data = read_profile(uid)
@@ -3557,7 +3557,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_firebase_user)):
 # 5b. PERMANENT DELETE (server side, frees the storage counter too)
 # ==============================================================================
 @app.post("/api/messages/delete")
-def delete_messages(payload: DeleteMessagesRequest, user=Depends(verify_firebase_user)):
+def delete_messages(payload: DeleteMessagesRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     ids = [str(i).strip() for i in payload.ids if str(i).strip()]
 
@@ -3593,7 +3593,7 @@ def delete_messages(payload: DeleteMessagesRequest, user=Depends(verify_firebase
 # 5c. EMPTY TRASH IN ONE CALL
 # ==============================================================================
 @app.post("/api/messages/empty-trash")
-def empty_trash(user=Depends(verify_firebase_user)):
+def empty_trash(user=Depends(verify_caller)):
     """Delete everything in Trash and give the space back."""
     uid = user["uid"]
     coll = fs_db.collection("users").document(uid).collection("emails")
@@ -4121,7 +4121,7 @@ def send_fcm(uid: str, title: str, body: str, mail_id: str = "") -> int:
 
 
 @app.post("/api/push/fcm-subscribe")
-def fcm_subscribe(payload: FcmTokenRequest, user=Depends(verify_firebase_user)):
+def fcm_subscribe(payload: FcmTokenRequest, user=Depends(verify_caller)):
     token = payload.token.strip()
     if not token:
         raise HTTPException(status_code=400, detail="No token was sent.")
@@ -4131,7 +4131,7 @@ def fcm_subscribe(payload: FcmTokenRequest, user=Depends(verify_firebase_user)):
 
 
 @app.get("/api/push/last-status")
-def push_last_status(user=Depends(verify_firebase_user)):
+def push_last_status(user=Depends(verify_caller)):
     """What happened the last time real mail arrived, for this account."""
     record = rtdb.reference(push_path(user["uid"], "last")).get() or {}
     phones = rtdb.reference(push_path(user["uid"], "fcm")).get() or {}
@@ -4147,7 +4147,7 @@ def push_last_status(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/push/fcm-test")
-def fcm_test(user=Depends(verify_firebase_user)):
+def fcm_test(user=Depends(verify_caller)):
     """Send one notification to the caller's own phones, and say exactly what happened."""
     if messaging is None:
         return {"tokens": 0, "sent": 0, "error": "This server has no messaging library."}
@@ -4191,7 +4191,7 @@ def fcm_test(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/push/fcm-unsubscribe")
-def fcm_unsubscribe(payload: FcmTokenRequest, user=Depends(verify_firebase_user)):
+def fcm_unsubscribe(payload: FcmTokenRequest, user=Depends(verify_caller)):
     key = hashlib.sha256(payload.token.strip().encode("utf-8")).hexdigest()[:24]
     rtdb.reference(push_path(user["uid"], f"fcm/{key}")).delete()
     return {"status": "unsubscribed"}
@@ -4206,7 +4206,7 @@ def push_public_key():
 
 
 @app.post("/api/push/subscribe")
-def push_subscribe(payload: PushSubscriptionRequest, user=Depends(verify_firebase_user)):
+def push_subscribe(payload: PushSubscriptionRequest, user=Depends(verify_caller)):
     if not push_enabled():
         raise HTTPException(status_code=503, detail="Push is not configured on the server yet.")
     if not payload.endpoint.startswith("https://"):
@@ -4219,7 +4219,7 @@ def push_subscribe(payload: PushSubscriptionRequest, user=Depends(verify_firebas
 
 
 @app.post("/api/push/unsubscribe")
-def push_unsubscribe(payload: PushSubscriptionRequest, user=Depends(verify_firebase_user)):
+def push_unsubscribe(payload: PushSubscriptionRequest, user=Depends(verify_caller)):
     key = hashlib.sha256(payload.endpoint.encode("utf-8")).hexdigest()[:24]
     rtdb.reference(push_path(user["uid"], f"web/{key}")).delete()
     return {"status": "unsubscribed"}
@@ -4878,7 +4878,7 @@ def _contact_key(email: str) -> str:
 
 
 @app.get("/api/contacts")
-def contacts_list(user=Depends(verify_firebase_user)):
+def contacts_list(user=Depends(verify_caller)):
     """Every address this account has saved, newest name first."""
     uid = user["uid"]
     stored = rtdb.reference(f"users/{user_node(uid)}/contacts").get() or {}
@@ -4891,7 +4891,7 @@ def contacts_list(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/contacts")
-def contacts_save(payload: ContactRequest, user=Depends(verify_firebase_user)):
+def contacts_save(payload: ContactRequest, user=Depends(verify_caller)):
     """Remember one address. Sending to it again only updates the name."""
     uid = user["uid"]
     email = str(payload.email or "").strip().lower()
@@ -4926,7 +4926,7 @@ def _billing_plan_from_amount(amount: float) -> str:
 
 
 @app.get("/api/messages")
-def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(verify_firebase_user)):
+def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(verify_caller)):
     """The mailbox, read on the server, for the caller only.
 
     The app reads its own mail straight from Firestore. When that read is refused (a rule
@@ -4959,7 +4959,7 @@ def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(ver
 
 
 @app.get("/api/billing/status")
-def billing_status(user=Depends(verify_firebase_user)):
+def billing_status(user=Depends(verify_caller)):
     uid = user["uid"]
     profile = read_profile(uid)
     last = rtdb.reference(f"users/{user_node(uid)}/billing/last").get() or {}
@@ -4973,7 +4973,7 @@ def billing_status(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/billing/order")
-def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_firebase_user)):
+def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_caller)):
     """Start a payment. The page gets a session, and the plan waits for the webhook."""
     uid = user["uid"]
     plan = str(payload.plan or "").lower()
@@ -5639,7 +5639,7 @@ async def mcp_debug(token: str):
 
 
 @app.get("/api/mcp/health")
-def mcp_health(user=Depends(verify_firebase_user)):
+def mcp_health(user=Depends(verify_caller)):
     """Is the address live, and what does it offer. For when a platform says "denied"."""
     uid = user["uid"]
     stored = own_ref(uid, "mcp/link").get() or {}
@@ -5709,7 +5709,7 @@ async def mcp_probe(token: str, request: Request):
 
 
 @app.get("/api/mcp/link")
-def mcp_link(user=Depends(verify_firebase_user)):
+def mcp_link(user=Depends(verify_caller)):
     """The one address this person gives to apps, and who has used it."""
     uid = user["uid"]
     stored = own_ref(uid, "mcp/link").get() or {}
@@ -5768,7 +5768,7 @@ def _mcp_oauth_purge(uid: str, client_id: str = "") -> dict:
 
 
 @app.post("/api/mcp/link")
-def mcp_make_link(user=Depends(verify_firebase_user)):
+def mcp_make_link(user=Depends(verify_caller)):
     """Make the address, or regenerate it.
 
     Regenerating is the big switch: a new address, and every app that was using the old one
@@ -5799,7 +5799,7 @@ def mcp_make_link(user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/mcp/apps/{app_key}/revoke")
-def mcp_block_app(app_key: str, user=Depends(verify_firebase_user)):
+def mcp_block_app(app_key: str, user=Depends(verify_caller)):
     """Stop one app, without touching the others.
 
     With one address per person, this is a block by the name the app announces itself with.
@@ -5827,7 +5827,7 @@ def mcp_block_app(app_key: str, user=Depends(verify_firebase_user)):
 
 
 @app.post("/api/mcp/apps/{app_key}/allow")
-def mcp_allow_app(app_key: str, user=Depends(verify_firebase_user)):
+def mcp_allow_app(app_key: str, user=Depends(verify_caller)):
     """Let that app in again, for when it was blocked by mistake."""
     uid = user["uid"]
     node = f"users/{user_node(uid)}/mcp"
