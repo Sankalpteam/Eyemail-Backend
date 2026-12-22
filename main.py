@@ -165,6 +165,107 @@ class InternalSendMailRequest(BaseModel):
     sender_name: str = "Indoworkspace Security"
 
 
+# Where Indo-Account lives, and how long an answer from it is trusted. Empty means this
+# road is not switched on yet, and only Firebase tokens are accepted.
+INDO_ACCOUNT_URL = os.environ.get("INDO_ACCOUNT_URL", "").strip().rstrip("/")
+INDO_ACCOUNT_CACHE_SECONDS = int(os.environ.get("INDO_ACCOUNT_CACHE_SECONDS", "60"))
+_indo_cache: dict = {}
+
+
+ACCOUNT_KINDS = ("personal", "business")
+
+
+def _kind_of(address: str) -> str:
+    """Which tree this person belongs to: personal, or business.
+
+    The record says so itself, so a personal address can never be answered out of the
+    company tree and the reverse. The path is only a fallback for an old record.
+    """
+    record = read_profile(address)
+    if isinstance(record, dict) and record:
+        if str(record.get("accountType") or "").lower() == "business":
+            return "business"
+        return "personal"
+    if isinstance(rtdb.reference(panel_path(address)).get(), dict):
+        return "business"
+    if isinstance(rtdb.reference(profile_path(address)).get(), dict):
+        return "personal"
+    return ""
+
+
+def _indo_whoami(token: str, kind: str = ""):
+    """Ask Indo-Account who this token belongs to. None if it cannot say.
+
+    The answer is kept for a minute, because every request carries the same token and a
+    round trip on each of them would make the mailbox slow for no gain.
+    """
+    if not INDO_ACCOUNT_URL:
+        return None
+    now = time.time()
+    kept = _indo_cache.get((token, kind))
+    if kept and now - kept[0] < INDO_ACCOUNT_CACHE_SECONDS:
+        return kept[1]
+    try:
+        params = {"kind": kind} if kind else None
+        res = requests.get(
+            f"{INDO_ACCOUNT_URL}/api/v1/me",
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=6,
+        )
+        if res.status_code != 200:
+            return None
+        data = res.json()
+        address = str(data.get("eyemail_id") or data.get("indo_id") or data.get("email") or "").strip().lower()
+        if "@" not in address:
+            return None
+        _indo_cache[(token, kind)] = (now, address)
+        if len(_indo_cache) > 500:
+            for key in list(_indo_cache)[:100]:
+                _indo_cache.pop(key, None)
+        return address
+    except Exception as error:
+        print(f"[identity] could not ask Indo-Account: {error}", flush=True)
+        return None
+
+
+def verify_caller(authorization: str = Header(None), x_account_kind: str = Header(None)):
+    """Who is calling. Firebase today, Indo-Account as well once it is switched on.
+
+    One place, so the day the identity service changes, no route has to be touched.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = authorization.split("Bearer ")[1].strip()
+    kind = (x_account_kind or "").strip().lower()
+    if kind and kind not in ACCOUNT_KINDS:
+        raise HTTPException(status_code=400, detail="Say personal or business.")
+
+    try:
+        claims = auth.verify_id_token(token)
+    except Exception:
+        claims = None
+
+    if claims is None:
+        address = _indo_whoami(token, kind)
+        if not address:
+            raise HTTPException(status_code=401, detail="Invalid or expired sign in")
+        claims = {"uid": address, "email": address, "source": "indo-account"}
+
+    address = str(claims.get("uid") or "").strip().lower()
+    # A page can only reach the tree it named. A personal sign in cannot open a company
+    # mailbox, and a company sign in cannot open a personal one.
+    if kind and address:
+        actual = _kind_of(address)
+        if actual and actual != kind:
+            raise HTTPException(
+                status_code=403,
+                detail=f"That is a {actual} account. Sign in on the {actual} tab.",
+            )
+        claims["kind"] = actual or kind
+    return claims
+
+
 def verify_firebase_user(authorization: str = Header(None)):
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
