@@ -240,7 +240,13 @@ def indo_exchange(payload: dict, response: Response):
         samesite="lax",
         path="/",
     )
-    return {"address": address, "expires_in": answer.get("expires_in")}
+    # The token is also returned, so a page on our own site can use it as a bearer when a
+    # cross-site cookie is refused. It is kept in sessionStorage, not in a long lived store.
+    return {
+        "address": address,
+        "token": token,
+        "expires_in": answer.get("expires_in"),
+    }
 
 
 @router.post("/api/auth/signup")
