@@ -1,0 +1,1097 @@
+"""The routes of one side. Shared helpers come from core; nothing here is imported by
+the other side, so a change on one side cannot break the other."""
+
+from fastapi import APIRouter
+
+from shared.core import *  # noqa: F401,F403  the shared helpers and settings
+
+router = APIRouter()
+
+@router.post("/api/send-email")
+def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
+    uid = user["uid"]
+    user_ref = rtdb.reference(root_path(uid))
+    user_data = read_profile(uid)
+
+    if not user_data:
+        raise HTTPException(status_code=404, detail="Sender Eyemail profile not found")
+
+    sender_email = user_data.get("email", "").lower()
+    sender_name = user_data.get("name", sender_email.split("@")[0])
+
+    # The address the person chose, if they own it. This is the only place that decides.
+    chosen = (payload.fromAddress or "").strip().lower()
+    if chosen and _address_index_get(chosen) == uid:
+        sender_email = chosen
+        sender_name = sender_name or chosen.split("@")[0]
+
+    # A verified domain is the person's own name on their mail. Until one is verified the
+    # address stays on eyemail.in, which is what actually works today.
+    domains = user_data.get("domains") or {}
+    if isinstance(domains, dict) and not chosen:
+        for _key, dom in domains.items():
+            if not isinstance(dom, dict) or not dom.get("verified"):
+                continue
+            local = sender_email.split("@")[0]
+            candidate = f"{local}@{str(dom.get('domain', '')).lower()}"
+            if "@" in candidate and not candidate.endswith("@"):
+                sender_email = candidate
+                break
+    # A business mailbox is never free. Until its company has paid, it does not send, and
+    # it says so, rather than quietly using the personal limits.
+    if str(user_data.get("accountType") or "").lower() == "business":
+        company = str(user_data.get("orgDomain") or "")
+        company_plan = str((_org_ref(company, "plan").get() if company else "") or "").lower()
+        own_plan = str(user_data.get("plan") or "").lower()
+        if company_plan in ("", "pending", "free") and own_plan in ("", "pending", "free"):
+            raise HTTPException(
+                status_code=402,
+                detail="This mailbox waits for its plan. The owner pays on the Payments screen, "
+                       "and mail starts the moment it is confirmed.",
+            )
+
+    if user_data.get("outgoing") is False:
+        raise HTTPException(
+            status_code=403,
+            detail="Sending is switched off for this mailbox by its owner. Ask them to switch it on.",
+        )
+    if str(user_data.get("status") or "").lower() == "suspended":
+        raise HTTPException(
+            status_code=403,
+            detail="This mailbox is suspended by its owner, so it cannot send. Ask them to switch it back on.",
+        )
+
+    user_plan = user_data.get("plan", "free")
+    current_used = int(user_data.get("storageUsedBytes", 0))
+
+    to_email = payload.to.strip().lower()
+    subject = payload.subject.strip() or "(No Subject)"
+    body = payload.body.strip()
+    signature = str((read_profile(uid) or {}).get("signature") or "").strip()
+    if signature and signature not in body:
+        body = f"{body}\n\n{signature}"
+
+    if not body:
+        raise HTTPException(status_code=400, detail="Email body cannot be empty")
+
+    # Cc and Bcc, cleaned, de-duplicated and never the sender itself
+    def clean_addrs(items):
+        out, seen = [], set()
+        for raw in items:
+            addr = str(raw).strip().lower()
+            if not addr or addr in seen or addr == sender_email:
+                continue
+            seen.add(addr)
+            out.append(addr)
+        return out
+
+    cc_list = clean_addrs(payload.cc)
+    bcc_list = clean_addrs(payload.bcc)
+    if to_email in cc_list or to_email in bcc_list:
+        cc_list = [a for a in cc_list if a != to_email]
+        bcc_list = [a for a in bcc_list if a != to_email]
+
+    all_recipients = [to_email] + cc_list + bcc_list
+    if len(all_recipients) > 20:
+        raise HTTPException(status_code=400, detail="Too many recipients (max 20).")
+
+    # An address with no @ used to be handed to the mail provider, which answered with a
+    # raw error about a field the person never typed. Say which address is wrong instead.
+    def looks_like_address(addr: str) -> bool:
+        if addr.count("@") != 1:
+            return False
+        local, _, domain = addr.partition("@")
+        return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
+
+    for addr in all_recipients:
+        if not looks_like_address(addr):
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{addr}' is not a complete address. Check the part after the @.",
+            )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    snippet = re.sub(r"\s+", " ", body)[:120]
+    msg_size = len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256
+
+    def store_message(owner_uid: str, folder: str, is_read: bool, recipient: str):
+        fs_db.collection("users").document(owner_uid).collection("emails").add({
+            "from": sender_email,
+            "fromName": sender_name,
+            "to": recipient,
+            "cc": cc_list,
+            "ccText": ", ".join(cc_list),
+            "bcc": bcc_list if folder == "sent" else [],
+            "subject": subject,
+            "body": body,
+            "snippet": snippet,
+            "folder": folder,
+            "read": is_read,
+            "starred": False,
+            "timestamp": firestore.SERVER_TIMESTAMP,
+            "createdAt": now_iso,
+        })
+
+    # Same rule for the sender: old Trash is emptied before the mailbox is called full.
+    try:
+        if purge_old_trash(uid):
+            user_data = read_profile(uid) or user_data
+    except Exception as exc:
+        print(f"[trash] purge before send failed for {uid}: {exc}", flush=True)
+
+    sender_used, sender_limit, sender_full = storage_state(user_data)
+    if sender_full:
+        raise HTTPException(
+            status_code=507,
+            detail=("Your storage is full. Empty Trash or delete some mail, "
+                    "and sending works again."),
+        )
+
+    # CASE A: every recipient is @eyemail.in -> deliver inside, no Brevo call
+    if all(addr.endswith(f"@{DOMAIN_NAME}") for addr in all_recipients):
+        for addr in all_recipients:
+            target_username = rtdb_safe_key(addr.split("@")[0])
+            target_uid = resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+            if not target_uid:
+                raise HTTPException(status_code=404, detail=f"Address {addr} does not exist.")
+
+            target_user_ref = rtdb.reference(root_path(target_uid))
+            target_profile = read_profile(target_uid) or {}
+            target_used = int(target_profile.get("storageUsedBytes", 0))
+            # A full mailbox must behave the same whether the mail comes from outside or
+            # from another Eyemail address, or the quota means nothing.
+            _t_used, _t_limit, target_full = storage_state(target_profile)
+            if target_full:
+                raise HTTPException(
+                    status_code=507,
+                    detail=f"The mailbox {addr} is full, so the mail was not delivered.",
+                )
+
+            store_message(target_uid, "inbox", False, addr)
+            target_user_ref.update({"storageUsedBytes": target_used + msg_size})
+            # An Eyemail to Eyemail mail to a company address counts in the pool too.
+            _pool = str((target_profile or {}).get("orgDomain") or "")
+            if _pool:
+                _org_add_used(_pool, addr, msg_size)
+
+            # A mail from another Eyemail user is still mail: it must buzz the phone.
+            try:
+                send_web_push(target_uid, sender_name or sender_email, subject)
+            except Exception:
+                pass
+            try:
+                send_fcm(target_uid, sender_name or sender_email, subject)
+            except Exception:
+                pass
+
+        store_message(uid, "sent", True, to_email)
+        user_ref.update({"storageUsedBytes": current_used + msg_size})
+        _log_activity(uid, "sent", to_email)
+
+        return {"status": "sent", "delivery": "internal", "to": to_email,
+                "cc": cc_list,
+            "ccText": ", ".join(cc_list), "bcc": bcc_list}
+
+    # CASE B: at least one external recipient -> Brevo
+    policy = user_data.get("policy") if isinstance(user_data.get("policy"), dict) else {}
+    daily_limit = PAID_DAILY_EXTERNAL_LIMIT if user_plan != "free" else FREE_DAILY_EXTERNAL_LIMIT
+    if int(policy.get("outsideLimit", 0) or 0) > 0:
+        daily_limit = int(policy["outsideLimit"])
+    # A company may keep its people writing only to each other. That is the owner's call.
+    if str(policy.get("scope") or "anyone").lower() == "internal":
+        company = str(user_data.get("orgDomain") or "")
+        if company and not to_email.endswith(f"@{company}") and not to_email.endswith(f"@{DOMAIN_NAME}"):
+            raise HTTPException(
+                status_code=403,
+                detail="This mailbox may write only inside the company. Ask the owner to change that.",
+            )
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # One person cannot send faster than this, whatever the daily allowance.
+    take_slot(usage_path(uid, "limits/send"), max_count=30, window_seconds=60)
+    # Ask first whether the day is already full, then count only after the mail left.
+    # Counting before the send meant a Brevo failure burned one of the fifty for nothing.
+    count_daily(usage_path(uid, f"daily/{today_str}"), daily_limit, dry_run=True)
+
+    body = _clean_outgoing(body)
+    try:
+        send_via_brevo(sender_name, sender_email, to_email, subject, body, cc=cc_list, bcc=bcc_list)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        text = str(exc).lower()
+        if "sender" in text and ("invalid" in text or "not valid" in text or "unauthorized" in text):
+            raise HTTPException(
+                status_code=400,
+                detail=(f"The mail provider will not send from {sender_email} yet. "
+                        "Authenticate the domain at Brevo, then try again."),
+            )
+        raise
+    count_daily(usage_path(uid, f"daily/{today_str}"), daily_limit)
+    prune_daily(uid)
+
+    store_message(uid, "sent", True, to_email)
+    user_ref.update({"storageUsedBytes": current_used + msg_size})
+
+    return {"status": "sent", "delivery": "brevo", "to": to_email,
+            "cc": cc_list,
+            "ccText": ", ".join(cc_list), "bcc": bcc_list}
+
+
+@router.post("/api/messages/delete")
+def delete_messages(payload: DeleteMessagesRequest, user=Depends(verify_caller)):
+    uid = user["uid"]
+    ids = [str(i).strip() for i in payload.ids if str(i).strip()]
+
+    if not ids:
+        raise HTTPException(status_code=400, detail="No messages selected.")
+    if len(ids) > 100:
+        raise HTTPException(status_code=400, detail="Delete at most 100 messages at a time.")
+
+    coll = fs_db.collection("users").document(uid).collection("emails")
+    freed = 0
+    deleted = 0
+
+    for message_id in ids:
+        ref = coll.document(message_id)
+        snapshot = ref.get()
+        if not snapshot.exists:
+            continue
+        data = snapshot.to_dict() or {}
+        freed += len((data.get("body") or "").encode("utf-8"))
+        freed += len((data.get("subject") or "").encode("utf-8")) + 256
+        ref.delete()
+        deleted += 1
+
+    if freed:
+        user_ref = rtdb.reference(f"users/{user_node(uid)}")
+        used = int((user_ref.get() or {}).get("storageUsedBytes", 0))
+        user_ref.update({"storageUsedBytes": max(0, used - freed)})
+
+    return {"status": "deleted", "deleted": deleted, "freedBytes": freed}
+
+
+@router.post("/api/messages/empty-trash")
+def empty_trash(user=Depends(verify_caller)):
+    """Delete everything in Trash and give the space back."""
+    uid = user["uid"]
+    coll = fs_db.collection("users").document(uid).collection("emails")
+
+    try:
+        docs = list(coll.where("folder", "==", "trash").stream())
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not read Trash.")
+
+    freed = 0
+    deleted = 0
+    for doc in docs:
+        data = doc.to_dict() or {}
+        freed += len((data.get("body") or "").encode()) + len((data.get("subject") or "").encode()) + 256
+        try:
+            doc.reference.delete()
+            deleted += 1
+        except Exception as error:
+            print(f"[trash] could not delete {doc.id}: {error}", flush=True)
+
+    if freed:
+        user_ref = rtdb.reference(f"users/{user_node(uid)}")
+        current = int((user_ref.get() or {}).get("storageUsedBytes", 0))
+        user_ref.update({"storageUsedBytes": max(0, current - freed)})
+
+    return {"status": "emptied", "deleted": deleted, "freedBytes": freed}
+
+
+@router.post("/webhook/ses")
+async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(None)):
+    """Mail that arrived at a customer's own domain, on its way into the mailbox.
+
+    Amazon puts the raw message in a bucket and tells us where. We read it, work out the
+    person it is for, and hand it to the same place the other road hands its mail, so there
+    is one path into a mailbox, not two.
+    """
+    incoming_secret = str(x_eyemail_secret or "").strip()
+    expected = os.environ.get("SES_WEBHOOK_SECRET", "") or WEBHOOK_SECRET
+    if not expected or not incoming_secret or not secrets.compare_digest(incoming_secret, expected):
+        raise HTTPException(status_code=403, detail="Unauthorized.")
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="The notification must be JSON.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="The notification must be a JSON object.")
+
+    event = body
+    if body.get("Type") in ("Notification", "SubscriptionConfirmation") and body.get("Message"):
+        if body["Type"] == "SubscriptionConfirmation":
+            return {"status": "confirmed"}
+        try:
+            event = _json.loads(body["Message"])
+        except Exception:
+            raise HTTPException(status_code=400, detail="The message inside the notification is not JSON.")
+
+    receipt = event.get("receipt") or {}
+    mail = event.get("mail") or {}
+    action = receipt.get("action") or {}
+    bucket = action.get("bucketName") or ""
+    key = action.get("objectKey") or ""
+    recipients = receipt.get("recipients") or mail.get("destination") or []
+    if isinstance(recipients, str):
+        recipients = [recipients]
+    if not recipients:
+        raise HTTPException(status_code=400, detail="The notification names no recipient.")
+
+    raw_text = ""
+    if bucket and key:
+        try:
+            import boto3  # only needed when the bucket road is used
+            s3 = boto3.client(
+                "s3",
+                region_name=os.environ.get("AWS_REGION", "").strip() or None,
+                aws_access_key_id=os.environ.get("AWS_ACCESS_KEY_ID", "").strip() or None,
+                aws_secret_access_key=os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip() or None,
+            )
+            raw_text = s3.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8", "replace")
+        except Exception as error:
+            print(f"[ses] could not read s3://{bucket}/{key}: {error}", flush=True)
+            raise HTTPException(status_code=503, detail="The message could not be read from the bucket.")
+
+    # A message body can also be handed to us directly, which makes a test possible.
+    if not raw_text:
+        raw_text = str(event.get("raw") or event.get("content") or "")
+
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="There was no message to read.")
+
+    msg = Parser(policy=policy.default).parsestr(raw_text)
+    from_name, from_addr = parseaddr(msg.get("From", ""))
+    subject = _decode_words(msg.get("Subject", "") or "(No Subject)")
+
+    text_body, html_body = "", ""
+    if msg.is_multipart():
+        for part in msg.walk():
+            kind = part.get_content_type()
+            if part.get_content_maintype() == "multipart":
+                continue
+            try:
+                content = part.get_content()
+            except Exception:
+                continue
+            if kind == "text/plain" and not text_body:
+                text_body = content
+            elif kind == "text/html" and not html_body:
+                html_body = content
+    else:
+        try:
+            text_body = msg.get_content()
+        except Exception:
+            text_body = ""
+
+    delivered = 0
+    for recipient in recipients:
+        _, to_addr = parseaddr(str(recipient))
+        to_addr = (to_addr or str(recipient)).strip().lower()
+        if "@" not in to_addr:
+            continue
+        try:
+            answer = requests.post(
+                f"{CONNECTOR_BASE_URL}/webhook/inbound",
+                headers={"X-Webhook-Secret": WEBHOOK_SECRET, "Content-Type": "application/json"},
+                json={
+                    "from": (from_addr or "").strip().lower(),
+                    "to": to_addr,
+                    "subject": subject,
+                    "text": text_body,
+                    "raw": raw_text,
+                },
+                timeout=20,
+            )
+            if answer.status_code >= 300:
+                print(f"[ses] inbound refused {to_addr}: {answer.status_code} {answer.text[:120]}", flush=True)
+                continue
+            delivered += 1
+        except Exception as error:
+            print(f"[ses] could not hand mail for {to_addr} on: {error}", flush=True)
+
+    return {"status": "stored", "delivered": delivered}
+
+
+@router.post("/webhook/inbound")
+async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header(None)):
+    """Receives incoming emails forwarded by Cloudflare Email Worker."""
+    # A body that is not JSON, or JSON that is not an object, used to crash here and come
+    # back as a 500. The mail service retries a 500, so one bad payload became a loop.
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Inbound mail must be JSON.")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Inbound mail must be a JSON object.")
+
+    incoming_secret = str(x_webhook_secret or data.get("secret") or "").strip()
+
+    if not WEBHOOK_SECRET or not incoming_secret or not secrets.compare_digest(incoming_secret, WEBHOOK_SECRET):
+        raise HTTPException(status_code=403, detail="Unauthorized inbound webhook request")
+
+    from_raw = data.get("from") or data.get("sender") or ""
+    to_raw = data.get("to") or data.get("recipient") or ""
+    raw_email = data.get("raw", "")
+
+    _, sender_email = parseaddr(from_raw)
+    sender_email = (sender_email or from_raw).strip().lower()
+    sender_name = sender_email.split("@")[0] if "@" in sender_email else sender_email
+
+    _, to_email = parseaddr(to_raw)
+    to_email = (to_email or to_raw).strip().lower()
+
+    subject = _decode_words((data.get("subject") or "(No Subject)").strip())
+    body = _decode_transfer(
+        _decode_words((data.get("text") or data.get("body") or "").strip()),
+        str(data.get("transferEncoding") or ""),
+    )
+
+    incoming_cc = []
+    if raw_email:
+        try:
+            msg = Parser(policy=policy.default).parsestr(raw_email)
+            hdr_name, hdr_addr = parseaddr(msg.get("From", ""))
+            if hdr_name:
+                sender_name = hdr_name.strip()
+            if hdr_addr and not sender_email:
+                sender_email = hdr_addr.strip().lower()
+            if msg.get("Subject"):
+                subject = msg.get("Subject").strip() or subject
+            if msg.get("Cc"):
+                incoming_cc = [
+                    addr.strip().lower()
+                    for _, addr in getaddresses([msg.get("Cc", "")])
+                    if addr and "@" in addr
+                ]
+            else:
+                incoming_cc = []
+
+            extracted_text = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    if part.get_content_type() == "text/plain" and not part.get_filename():
+                        extracted_text = part.get_content().strip()
+                        if extracted_text:
+                            break
+            elif msg.get_content_type() == "text/plain":
+                extracted_text = msg.get_content().strip()
+
+            if extracted_text:
+                body = extracted_text
+        except Exception:
+            pass
+
+    if not body:
+        body = "(Empty message)"
+
+    # Firestore refuses a document over 1 MB, and a refused document is a lost mail.
+    # A long mail is cut and labelled, which is honest and keeps the rest.
+    limit_bytes = 900_000
+    truncated = False
+    if len(body.encode("utf-8")) > limit_bytes:
+        body = body.encode("utf-8")[:limit_bytes].decode("utf-8", "ignore")
+        body += "\n\n[This mail was longer than the mailbox accepts. The rest was not stored.]"
+        truncated = True
+
+    indexed_uid = _address_index_get(to_email) if to_email else None
+
+    # A group is one address for a team. Every person in it gets their own copy, so the
+    # pool and each person's share stay true, and no one sees another's copy.
+    if to_email and not indexed_uid:
+        group = _group_lookup(to_email)
+        if group:
+            _fan_out_group(to_email, group, data, sender_email, sender_name, subject, body)
+            return {"status": "group", "to": to_email, "delivered": len(group)}
+
+    # A company's own domain is a real place for mail, and its catch-all may take a name
+    # that does not exist. This is decided before anything is refused.
+    caught = ""
+    catch_domain = to_email.split("@")[-1] if "@" in to_email else ""
+    catch_all = ""
+    if catch_domain and catch_domain != DOMAIN_NAME:
+        try:
+            catch_all = rtdb.reference(f"orgs/{rtdb_safe_key(catch_domain)}/catchAll").get() or ""
+        except Exception:
+            catch_all = ""
+
+    if not to_email or (not indexed_uid and not to_email.endswith(f"@{DOMAIN_NAME}")
+                        and not (isinstance(catch_all, str) and "@" in catch_all)):
+        raise HTTPException(status_code=400, detail="Invalid recipient domain")
+
+    target_username = rtdb_safe_key(to_email.split("@")[0])
+    target_uid = indexed_uid or resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+
+    if not target_uid and isinstance(catch_all, str) and "@" in catch_all and _address_index_get(catch_all):
+        caught = to_email
+        to_email = catch_all
+        target_uid = _address_index_get(catch_all)
+        target_username = rtdb_safe_key(to_email.split("@")[0])
+
+    if not target_uid:
+        raise HTTPException(status_code=404, detail=f"Mailbox {to_email} does not exist")
+
+    # Cloudflare retries a delivery when the webhook is slow or the connection drops, and
+    # the retry arrived as a second copy of the same mail. One mail, stored once.
+    seen_ref = own_ref(target_uid, "seen")
+    message_id = str(data.get("messageId") or "").strip()
+    if message_id:
+        # The mail says what it is. Two different mails never share this, and a retry
+        # always does, so the answer here is a fact and not a guess.
+        digest = hashlib.sha256(f"id|{message_id}".encode("utf-8")).hexdigest()[:32]
+        window = 6 * 3600
+    else:
+        # No id: fall back to what the mail contains, and keep the window short, because
+        # two identical mails a minute apart are two real mails.
+        digest = hashlib.sha256(
+            f"{sender_email}|{to_email}|{subject}|{len(body)}|{body[:200]}".encode("utf-8")
+        ).hexdigest()[:32]
+        window = 300
+    seen = seen_ref.get() or {}
+    if isinstance(seen, dict):
+        stamp = seen.get(digest)
+        if stamp and (time.time() - float(stamp)) < window:
+            return {"status": "duplicate", "to": to_email}
+
+    # Empty the old Trash before asking whether there is room. Otherwise a person who has
+    # not opened the app in weeks keeps mail that the terms say is gone after 30 days, and
+    # their mailbox answers "full" to a sender for no reason.
+    try:
+        purge_old_trash(target_uid)
+    except Exception as exc:
+        print(f"[trash] purge before delivery failed for {target_uid}: {exc}", flush=True)
+
+    target_user_ref = rtdb.reference(root_path(target_uid))
+    target_profile = read_profile(target_uid) or {}
+    company_for_block = str((target_profile or {}).get("orgDomain") or "")
+    if company_for_block:
+        why = _blocked_reason(company_for_block, sender_email)
+        if why:
+            raise HTTPException(status_code=403, detail=why)
+
+    if str(target_profile.get("status") or "").lower() == "suspended" or target_profile.get("incoming") is False:
+        raise HTTPException(status_code=403, detail=f"Mailbox {to_email} is not taking mail right now.")
+
+    _used, _limit, target_full = storage_state(target_profile)
+    if target_full:
+        # The sender is told the mailbox is full instead of losing the mail quietly.
+        raise HTTPException(status_code=507, detail=f"Mailbox {to_email} is full.")
+    target_used = int(target_profile.get("storageUsedBytes", 0) or 0)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    snippet = re.sub(r"\s+", " ", body)[:120]
+    msg_size = len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256
+
+    score, reasons = spam_score(subject, body)
+    target_folder = "spam" if score >= SPAM_THRESHOLD else "inbox"
+
+    stored_ref = fs_db.collection("users").document(target_uid).collection("emails").add({
+        "from": sender_email,
+        "fromName": sender_name or sender_email,
+        "to": to_email,
+        **({"caughtFrom": caught} if caught else {}),
+        "subject": subject,
+        "body": body,
+        "cc": incoming_cc,
+        "ccText": ", ".join(incoming_cc),
+        "snippet": snippet,
+        "folder": target_folder,
+        "read": False,
+        "starred": False,
+        "timestamp": firestore.SERVER_TIMESTAMP,
+        "createdAt": now_iso,
+        **({"spamScore": score, "spamReasons": reasons} if target_folder == "spam" else {}),
+        **({"truncated": True} if truncated else {}),
+    })
+    _fresh = read_profile(target_uid) or {}
+    _fresh["storageUsedBytes"] = int(_fresh.get("storageUsedBytes", 0) or 0) + msg_size
+    write_profile(target_uid, _fresh)
+    target_profile = _fresh
+    _log_activity(target_uid, "received", sender_email)
+    _maybe_vacation_reply(target_uid, to_email, sender_email, subject, target_profile)
+    # The company pool is the owner's number, and every mail to a company address counts in it.
+    _company = str((target_profile or {}).get("orgDomain") or "")
+    if _company:
+        _org_add_used(_company, to_email, msg_size)
+
+    # Remember this mail for fifteen minutes, so a retry from the mail service is not
+    # stored a second time. Old entries are dropped on the way.
+    try:
+        keep = {k: v for k, v in (seen if isinstance(seen, dict) else {}).items()
+                if time.time() - float(v) < 7 * 3600}
+        keep[digest] = time.time()
+        seen_ref.set(keep)
+    except Exception:
+        pass
+
+    # A notification, but only for real mail, never for something filed as junk.
+    if target_folder == "inbox":
+        # Each channel is tried on its own: a browser push that fails must never
+        # stop the phone from being told, and vice versa.
+        fcm_sent, fcm_error = 0, ""
+        try:
+            fcm_sent = send_fcm(target_uid, sender_name or sender_email, subject or "(no subject)",
+                                getattr(stored_ref, "id", "") or "")
+        except Exception as exc:
+            fcm_error = str(exc)[:200]
+        try:
+            send_web_push(target_uid, sender_name or sender_email, subject or "(no subject)")
+        except Exception:
+            pass
+        # Remember what happened for this mail, so "why no notification" has an answer.
+        try:
+            rtdb.reference(push_path(target_uid, "last")).set({
+                "at": now_iso,
+                "subject": subject or "(no subject)",
+                "fcmSent": fcm_sent,
+                "fcmError": fcm_error,
+            })
+        except Exception:
+            pass
+
+    return {"status": "received", "to": to_email}
+
+
+@router.post("/mcp/oauth/register")
+def oauth_register(payload: OAuthRegisterRequest):
+    """An app registers itself and gets a client id. No secret: this is a public client."""
+    uris = [u.strip() for u in (payload.redirect_uris or []) if str(u).strip().startswith("https://")]
+    if not uris:
+        raise HTTPException(status_code=400, detail="A redirect address starting with https:// is required.")
+    client_id = mcp_oauth.new_client_id()
+    rtdb.reference(f"mcp_oauth_clients/{client_id}").set({
+        "clientName": (payload.client_name or "An app").strip()[:60],
+        "redirectUris": uris[:10],
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return {
+        "client_id": client_id,
+        "client_name": (payload.client_name or "An app").strip()[:60],
+        "redirect_uris": uris[:10],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }
+
+
+@router.get("/mcp/oauth/authorize")
+def oauth_authorize_page(request: Request):
+    """The address an app sends the browser to.
+
+    A sign in is a GET, because the browser is the one that goes there. Opening it used to
+    answer "Method Not Allowed", which is what the person saw. Now it checks the app and the
+    return address, and hands the browser to our own allow page with the same details.
+    """
+    q = request.query_params
+    client_id = (q.get("client_id") or "").strip()
+    redirect_uri = (q.get("redirect_uri") or "").strip()
+    client = rtdb.reference(f"mcp_oauth_clients/{client_id}").get()
+    if not isinstance(client, dict):
+        return Response(
+            content=("<h1>Unknown app</h1><p>Start again from the app you want to connect.</p>"),
+            status_code=400, media_type="text/html",
+        )
+    if redirect_uri not in (client.get("redirectUris") or []):
+        return Response(
+            content=("<h1>Wrong return address</h1><p>This app did not register that address.</p>"),
+            status_code=400, media_type="text/html",
+        )
+
+    from urllib.parse import urlencode
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": q.get("state") or "",
+        "code_challenge": q.get("code_challenge") or "",
+        "code_challenge_method": q.get("code_challenge_method") or "S256",
+        "client_name": client.get("clientName") or "An app",
+    }
+    return RedirectResponse(f"{ALLOW_PAGE_URL}?{urlencode(params)}", status_code=302)
+
+
+@router.post("/mcp/oauth/authorize")
+def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(None)):
+    """The person pressed Allow, or did not. The app's name is remembered from here on."""
+    client = rtdb.reference(f"mcp_oauth_clients/{payload.client_id}").get()
+    if not isinstance(client, dict):
+        raise HTTPException(status_code=400, detail="Unknown app. Start again from the app.")
+    allowed_uris = client.get("redirectUris") or []
+    if payload.redirect_uri not in allowed_uris:
+        raise HTTPException(status_code=400, detail="That return address is not the one this app registered.")
+
+    def back(**params):
+        sep = "&" if "?" in payload.redirect_uri else "?"
+        query = "&".join(f"{k}={v}" for k, v in params.items() if v)
+        return {"redirect": f"{payload.redirect_uri}{sep}{query}"}
+
+    if not payload.allow:
+        return back(error="access_denied", state=payload.state)
+
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Sign in to allow an app.")
+    try:
+        who = auth.verify_id_token(authorization.split("Bearer ")[1].strip())
+    except Exception:
+        raise HTTPException(status_code=401, detail="Sign in again to allow an app.")
+    uid = who.get("uid", "")
+
+    code = mcp_oauth.new_secret(24)
+    rtdb.reference(f"mcp_oauth_codes/{mcp_oauth.hash_token(code)}").set({
+        "uid": uid,
+        "clientId": payload.client_id,
+        "redirectUri": payload.redirect_uri,
+        "challenge": payload.code_challenge,
+        "expiresAt": mcp_oauth.code_expiry(),
+    })
+    _mcp_note_app(uid, client.get("clientName") or "An app")
+    _oauth_note(payload.client_id, "allow", True, "code made")
+    return back(code=code, state=payload.state)
+
+
+@router.post("/mcp/oauth/token")
+async def oauth_token(request: Request):
+    raw = await _oauth_payload(request)
+    _oauth_note(
+        str(raw.get("client_id") or ""),
+        "token",
+        True,
+        ("ctype=" + (request.headers.get("content-type") or "")[:30]
+         + " keys=" + ",".join(sorted(raw.keys()))[:70]),
+    )
+    payload = OAuthTokenRequest(**{
+        k: raw.get(k) for k in (
+            "grant_type", "code", "client_id", "redirect_uri", "code_verifier", "refresh_token"
+        ) if raw.get(k) is not None
+    })
+    if payload.grant_type == "refresh_token":
+        entry = rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(payload.refresh_token)}").get()
+        if not isinstance(entry, dict) or not entry.get("isRefresh") or mcp_oauth.is_expired(entry.get("expiresAt")):
+            raise HTTPException(status_code=400, detail="That refresh token is not valid any more.")
+        return _oauth_issue(entry["uid"], entry.get("clientId", ""))
+
+    code_ref = rtdb.reference(f"mcp_oauth_codes/{mcp_oauth.hash_token(payload.code)}")
+    entry = code_ref.get()
+    if not isinstance(entry, dict):
+        raise HTTPException(status_code=400, detail="That code is not valid any more.")
+    if mcp_oauth.is_expired(entry.get("expiresAt")):
+        code_ref.delete()
+        raise HTTPException(status_code=400, detail="That code has expired. Start again.")
+    # The specification lets a client leave the return address out of the exchange, because it
+    # already sent it when the code was made. Demanding it here is what made a real client's
+    # exchange fail, and the app reported that as account linking being required.
+    if payload.redirect_uri and entry.get("redirectUri") != payload.redirect_uri:
+        raise HTTPException(status_code=400, detail="The return address does not match.")
+    if entry.get("challenge") and not mcp_oauth.pkce_ok(payload.code_verifier, entry["challenge"]):
+        _oauth_note(entry.get("clientId", ""), "token", False, "code check failed")
+        raise HTTPException(status_code=400, detail="The code check failed.")
+    code_ref.delete()
+    return _oauth_issue(entry["uid"], entry.get("clientId", ""))
+
+
+@router.post("/mcp/oauth/revoke")
+async def oauth_revoke(request: Request):
+    raw = await _oauth_payload(request)
+    token = str(raw.get("token") or "")
+    if token:
+        rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(token)}").delete()
+    return {"status": "revoked"}
+
+
+@router.get("/api/messages")
+def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(verify_caller)):
+    """The mailbox, read on the server, for the caller only.
+
+    The app reads its own mail straight from Firestore. When that read is refused (a rule
+    not published yet, a browser that cannot reach it), the page falls back to this, so a
+    mailbox still opens. Nothing here can reach anyone else's mail: the uid comes from the
+    token, never from the request.
+    """
+    uid = user["uid"]
+    wanted = (folder or "inbox").strip().lower()
+    if wanted not in ("inbox", "sent", "drafts", "spam", "trash", "starred", "all"):
+        wanted = "inbox"
+    take = max(1, min(int(limit_count or 50), 200))
+
+    rows = []
+    try:
+        coll = fs_db.collection("users").document(uid).collection("emails")
+        query = coll.where("folder", "==", wanted) if wanted != "all" else coll
+        for doc in query.stream():
+            data = doc.to_dict() or {}
+            if wanted == "starred" and not data.get("starred"):
+                continue
+            data["id"] = doc.id
+            rows.append(data)
+    except Exception as error:
+        print(f"[messages] read failed for {uid}: {error}", flush=True)
+        raise HTTPException(status_code=503, detail="The mailbox could not be read just now.")
+
+    rows.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
+    return {"folder": wanted, "total": len(rows), "messages": rows[:take]}
+
+
+@router.post("/mcp")
+@router.post("/mcp/{token}")
+async def mcp_endpoint(request: Request, token: str = ""):
+    """The connector address. One address per person, in the path."""
+    if not token:
+        header = request.headers.get("authorization") or ""
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    uid = _mcp_uid_for(token)
+    if not uid:
+        # The second way in: a token from the sign in. An unknown one still answers with the
+        # same sentence as before, so nothing about the address road changes.
+        uid = _oauth_uid_for(token)
+    if not uid:
+        # A refusal is recorded against nothing, because there is no account to record it
+        # against. That is itself the answer: the address is not one of ours any more.
+        return JSONResponse(
+            status_code=401,
+            content={"error": ("This connector address is not valid any more. Open Eyemail, "
+                               "Settings, Connections, and copy the address shown there.")},
+        )
+
+    # The last call used to be kept here for support. Nobody read it, so it is not written.
+
+    if not _mcp_take_call(uid):
+        return JSONResponse(
+            status_code=429,
+            content={"error": (f"This connection has used its {MCP_DAILY_CALLS} calls for today. "
+                               "It works again after midnight UTC.")},
+        )
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "JSON-RPC body expected."})
+
+
+    batched = isinstance(payload, list)
+    first = payload[0] if batched and payload else payload
+    client_name = ""
+    if isinstance(first, dict) and first.get("method") == "initialize":
+        info = (first.get("params") or {}).get("clientInfo") or {}
+        client_name = str(info.get("name") or "") if isinstance(info, dict) else ""
+    # Only a real refusal stops the call; an app with no name is simply not listed.
+    _mcp_note_app(uid, client_name)
+
+    profile = read_profile(uid)
+    caller = Caller(uid, profile.get("email", ""), _MCP_READS)
+    if batched:
+        answers = []
+        for one in payload:
+            got = await mcp_server.handle(one, caller)
+            if got is not None:
+                answers.append(got)
+        if not answers:
+            return Response(status_code=202)
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/event-stream" in accept and "application/json" not in accept:
+            body = "".join(f"event: message\ndata: {_json.dumps(a)}\n\n" for a in answers)
+            return Response(content=body, media_type="text/event-stream",
+                            headers={"Cache-Control": "no-cache"})
+        return JSONResponse(content=answers)
+
+    answer = await mcp_server.handle(payload, caller)
+    try:
+        last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
+        last.update({
+            "method": str((first or {}).get("method") or ""),
+            "client": str(((first or {}).get("params") or {}).get("clientInfo", {}).get("name") or "")
+            if isinstance(first, dict) else "",
+            "answered": "none" if answer is None else "ok",
+            "error": "" if answer is None or "error" not in (answer or {}) else str(answer["error"])[:120],
+        })
+        rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").set(last)
+    except Exception:
+        pass
+    if answer is None:
+        return Response(status_code=202)
+
+    # A client that asks for a stream gets a stream. One short event is a valid stream, and
+    # it is what a connector that only speaks SSE will accept.
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" in accept and "application/json" not in accept:
+        body = f"event: message\ndata: {_json.dumps(answer)}\n\n"
+        return Response(content=body, media_type="text/event-stream",
+                        headers={"Cache-Control": "no-cache"})
+    return JSONResponse(content=answer)
+
+
+@router.get("/mcp/{token}/debug")
+async def mcp_debug(token: str):
+    """The last call on this address, so a failing connector can be diagnosed in words."""
+    uid = _mcp_uid_for(token)
+    if not uid:
+        return JSONResponse(status_code=401, content={
+            "addressLive": False,
+            "hint": "This address is not one of ours any more. Copy the one in Settings, Connections.",
+        })
+    last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
+    # Which mailbox this address reads, and what it can see. Enough to compare with what the
+    # app shows, without printing the whole account id.
+    seen = {}
+    try:
+        coll = fs_db.collection("users").document(uid).collection("emails")
+        for doc in coll.limit(500).stream():
+            folder = str((doc.to_dict() or {}).get("folder") or "?")
+            seen[folder] = seen.get(folder, 0) + 1
+    except Exception as exc:
+        seen = {"error": str(exc)[:80]}
+    return {
+        "addressLive": True,
+        "lastCall": last,
+        "mailbox": {"uidTail": uid[-4:], "visible": seen},
+    }
+
+
+@router.get("/api/mcp/health")
+def mcp_health(user=Depends(verify_caller)):
+    """Is the address live, and what does it offer. For when a platform says "denied"."""
+    uid = user["uid"]
+    stored = own_ref(uid, "mcp/link").get() or {}
+    token = str(stored.get("value") or "")
+    live = bool(token) and _mcp_uid_for(token) == uid
+    return {
+        "addressSet": bool(token),
+        "addressLive": live,
+        "tools": [t["name"] for t in mcp_server.describe()],
+        "hint": "" if live else "Make a new address: the old one was regenerated or revoked.",
+    }
+
+
+@router.get("/mcp")
+async def mcp_root(request: Request):
+    """Opening the base address in a browser used to answer a bare error."""
+    if _wants_a_page(request):
+        return Response(content=MCP_BROWSER_PAGE, media_type="text/html")
+    return JSONResponse(status_code=405, content={"error": "Use POST with a connector address."})
+
+
+@router.get("/mcp/{token}")
+async def mcp_probe(token: str, request: Request):
+    """No server initiated stream here, and saying so is what the protocol expects.
+
+    It used to answer with JSON. A client that opens this to listen then received a body
+    that is not a stream, and the connection went nowhere. 405 is the honest answer, and
+    the header tells the client what it may do instead. A browser gets a page instead,
+    because a person who pastes the address there should not see a bare error.
+    """
+    if _wants_a_page(request):
+        return Response(content=MCP_BROWSER_PAGE, media_type="text/html")
+
+    uid = _mcp_uid_for(token) or _oauth_uid_for(token)
+    if not uid:
+        return JSONResponse(status_code=401, content={"error": "A valid connector token is required."})
+    return Response(status_code=405, headers={"Allow": "POST"})
+
+
+@router.get("/api/mcp/link")
+def mcp_link(user=Depends(verify_caller)):
+    """The one address this person gives to apps, and who has used it."""
+    uid = user["uid"]
+    stored = own_ref(uid, "mcp/link").get() or {}
+    apps = own_ref(uid, "mcp/apps").get() or {}
+    blocked = own_ref(uid, "mcp/blocked").get() or {}
+
+    listed = []
+    if isinstance(apps, dict):
+        for key, app in apps.items():
+            if not isinstance(app, dict):
+                continue
+            listed.append({
+                "key": key,
+                "name": app.get("name", "Unknown app"),
+                "firstSeen": app.get("firstSeen", ""),
+                "lastUsedAt": app.get("lastUsedAt", ""),
+                "uses": int(app.get("uses", 0) or 0),
+            })
+    listed.sort(key=lambda a: a.get("lastUsedAt", ""), reverse=True)
+
+    return {
+        "address": f"{CONNECTOR_BASE_URL}/mcp/{stored['value']}" if stored.get("value") else "",
+        "createdAt": stored.get("createdAt", ""),
+        "apps": listed,
+        "blocked": list(blocked.keys()) if isinstance(blocked, dict) else [],
+        "tools": [t["name"] for t in mcp_server.describe()],
+    }
+
+
+@router.post("/api/mcp/link")
+def mcp_make_link(user=Depends(verify_caller)):
+    """Make the address, or regenerate it.
+
+    Regenerating is the big switch: a new address, and every app that was using the old one
+    is cut off at once, because the old address stops existing.
+    """
+    uid = user["uid"]
+    node = f"users/{user_node(uid)}/mcp"
+    old = rtdb.reference(f"{node}/link").get() or {}
+    if old.get("value"):
+        try:
+            rtdb.reference(f"mcp_tokens/{token_key(old['value'])}").delete()
+        except Exception:
+            pass
+
+    token = new_token()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rtdb.reference(f"mcp_tokens/{token_key(token)}").set({"uid": uid})
+    rtdb.reference(f"{node}/link").set({"value": token, "createdAt": now_iso})
+    # A new address means a clean list: the old apps can no longer reach anything.
+    rtdb.reference(f"{node}/apps").delete()
+    rtdb.reference(f"{node}/blocked").delete()
+    purged = _mcp_oauth_purge(uid)
+    return {
+        "address": f"{CONNECTOR_BASE_URL}/mcp/{token}",
+        "createdAt": now_iso,
+        "cleared": purged,
+    }
+
+
+@router.post("/api/mcp/apps/{app_key}/revoke")
+def mcp_block_app(app_key: str, user=Depends(verify_caller)):
+    """Stop one app, without touching the others.
+
+    With one address per person, this is a block by the name the app announces itself with.
+    Said plainly: a different app could announce the same name, and the same app could
+    announce a different one, so this is a lock on a door, not a wall. Regenerating the
+    address is the wall.
+    """
+    uid = user["uid"]
+    node = f"users/{user_node(uid)}/mcp"
+    apps = rtdb.reference(f"{node}/apps").get() or {}
+    app = apps.get(app_key) if isinstance(apps, dict) else None
+    if not isinstance(app, dict):
+        raise HTTPException(status_code=404, detail="That app has not used this address.")
+    client_id = str(app.get("clientId") or "")
+    rtdb.reference(f"{node}/apps/{app_key}").delete()
+    if client_id:
+        _mcp_oauth_purge(uid, client_id)
+    # The app still works, because a name is not a permission. The note only stops the name
+    # from coming back into the list, which is what Revoke is for.
+    rtdb.reference(f"{node}/blocked/{app_key}").set({
+        "name": app.get("name", ""),
+        "revokedAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"status": "revoked", "name": app.get("name", "")}
+
+
+@router.post("/api/mcp/apps/{app_key}/allow")
+def mcp_allow_app(app_key: str, user=Depends(verify_caller)):
+    """Let that app in again, for when it was blocked by mistake."""
+    uid = user["uid"]
+    node = f"users/{user_node(uid)}/mcp"
+    blocked = rtdb.reference(f"{node}/blocked/{app_key}").get() or {}
+    rtdb.reference(f"{node}/blocked/{app_key}").delete()
+    # Back in the list as blocked-free, with the name it had, so the person sees what they allowed.
+    if isinstance(blocked, dict) and blocked.get("name"):
+        rtdb.reference(f"{node}/apps/{app_key}").update({
+            "name": blocked.get("name"),
+            "firstSeen": datetime.now(timezone.utc).isoformat(),
+            "lastUsedAt": "",
+            "uses": 0,
+        })
+    return {"status": "allowed"}
+
