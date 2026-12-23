@@ -226,7 +226,7 @@ def indo_exchange(payload: dict, response: Response):
 
     token = str(answer["access_token"])
     who = identity.token_still_good(token) or {}
-    address = str(who.get("eyemail_id") or who.get("email") or "").strip().lower()
+    address = str(who.get("user_id") or who.get("eyemail_id") or who.get("email") or "").strip().lower()
     if "@" not in address:
         raise HTTPException(status_code=400, detail="This code is no longer valid.")
 
