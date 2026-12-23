@@ -1851,4 +1851,26 @@ def _mcp_oauth_purge(uid: str, client_id: str = "") -> dict:
 
 # Everything above is shared with the three routers, including the names that start with an
 # underscore, so the star import brings all of them across.
+
+def uid_for_address(address: str) -> str:
+    """Which account owns this address.
+
+    The address index lived in Realtime Database, which is not in use any more, so the
+    login record itself is asked: a mailbox is keyed by the address it signs in with.
+    """
+    address = (address or "").strip().lower()
+    if "@" not in address:
+        return ""
+    try:
+        record = auth.get_user_by_email(address)
+        if record and record.uid:
+            return str(record.uid).strip().lower()
+    except Exception:
+        pass
+    try:
+        name = rtdb_safe_key(address.split("@")[0])
+        return resolve_uid(rtdb.reference(f"usernames/{name}").get())
+    except Exception:
+        return ""
+
 __all__ = [name for name in dir() if not name.startswith("__")]

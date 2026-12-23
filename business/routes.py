@@ -1317,8 +1317,7 @@ def internal_send_mail(payload: InternalSendMailRequest, _=Depends(verify_intern
     take_slot("system/limits/internal", max_count=120, window_seconds=60)
 
     if to_email.endswith(f"@{DOMAIN_NAME}"):
-        username = rtdb_safe_key(to_email.split("@")[0])
-        target_uid = resolve_uid(rtdb.reference(f"usernames/{username}").get())
+        target_uid = uid_for_address(to_email)
         if not target_uid:
             raise HTTPException(status_code=404, detail="Eyemail recipient does not exist")
 

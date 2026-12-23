@@ -150,8 +150,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
     # CASE A: every recipient is @eyemail.in -> deliver inside, no Brevo call
     if all(addr.endswith(f"@{DOMAIN_NAME}") for addr in all_recipients):
         for addr in all_recipients:
-            target_username = rtdb_safe_key(addr.split("@")[0])
-            target_uid = resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+            target_uid = uid_for_address(addr)
             if not target_uid:
                 raise HTTPException(status_code=404, detail=f"Address {addr} does not exist.")
 

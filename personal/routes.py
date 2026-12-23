@@ -379,8 +379,7 @@ def public_signup(payload: PublicSignupRequest):
     if recovery_email.endswith(f"@{DOMAIN_NAME}"):
         # Our own address needs no outside door: the code goes straight into that mailbox,
         # so a recovery address on eyemail.in works with no mail service switched on.
-        target_username = rtdb_safe_key(recovery_email.split("@")[0])
-        target_uid = resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+        target_uid = uid_for_address(recovery_email)
         if not target_uid:
             raise HTTPException(
                 status_code=404,
