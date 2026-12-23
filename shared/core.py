@@ -1118,7 +1118,7 @@ class SesNotification(BaseModel):
     receipt: dict = {}
     mail: dict = {}
 
-CONNECTOR_BASE_URL = os.getenv("CONNECTOR_BASE_URL", "https://eyemail-backend.onrender.com").rstrip("/")
+CONNECTOR_BASE_URL = os.getenv("CONNECTOR_BASE_URL", "https://eyemailmcp.indoworkspace.in").rstrip("/")
 
 VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
 
