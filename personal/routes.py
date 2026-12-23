@@ -233,7 +233,18 @@ def indo_exchange(payload: dict, response: Response):
     token = str(answer["access_token"])
     # Their answer already names the person, so no second call is needed to learn it. The
     # check is only a fallback for an answer that leaves it out.
-    address = str(answer.get("user_id") or answer.get("eyemail_id") or "").strip().lower()
+    address = ""
+    # Whatever they call the field, the address is the only value with an @ in it.
+    for key in ("user_id", "eyemail_id", "email", "identifier", "sub"):
+        value = answer.get(key)
+        if isinstance(value, str) and "@" in value:
+            address = value.strip().lower()
+            break
+    if not address:
+        for value in answer.values():
+            if isinstance(value, str) and "@" in value and " " not in value:
+                address = value.strip().lower()
+                break
     if "@" not in address:
         who = identity.token_still_good(token) or {}
         address = str(who.get("user_id") or who.get("eyemail_id") or who.get("email") or "").strip().lower()
