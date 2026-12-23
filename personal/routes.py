@@ -373,8 +373,38 @@ def public_signup(payload: PublicSignupRequest):
         f"Enter it on the signup page to activate {eyemail_address}. It expires in 10 minutes.\n\n"
         f"— Team Eyemail"
     )
-    send_via_brevo("Eyemail", f"security@{DOMAIN_NAME}", recovery_email,
-                   f"{otp_code} is your Eyemail verification code", body)
+    subject = f"{otp_code} is your Eyemail verification code"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    if recovery_email.endswith(f"@{DOMAIN_NAME}"):
+        # Our own address needs no outside door: the code goes straight into that mailbox,
+        # so a recovery address on eyemail.in works with no mail service switched on.
+        target_username = rtdb_safe_key(recovery_email.split("@")[0])
+        target_uid = resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+        if not target_uid:
+            raise HTTPException(
+                status_code=404,
+                detail=f"{recovery_email} does not exist. Use an address that is already open.",
+            )
+        try:
+            fs_db.collection("users").document(target_uid).collection("emails").add({
+                "from": f"security@{DOMAIN_NAME}",
+                "fromName": "Eyemail",
+                "to": recovery_email,
+                "subject": subject,
+                "body": body,
+                "snippet": f"Your Eyemail verification code is {otp_code}.",
+                "folder": "inbox",
+                "read": False,
+                "starred": False,
+                "timestamp": firestore.SERVER_TIMESTAMP,
+                "createdAt": now_iso,
+            })
+        except Exception as error:
+            print(f"[signup-otp] internal delivery failed for {recovery_email}: {error}", flush=True)
+            raise HTTPException(status_code=503, detail="The code could not be delivered just now.")
+    else:
+        send_via_brevo("Eyemail", f"security@{DOMAIN_NAME}", recovery_email, subject, body)
 
     return {
         "status": "otp_sent",
