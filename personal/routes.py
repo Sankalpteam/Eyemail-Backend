@@ -158,7 +158,32 @@ def register_mailbox(payload: RegisterMailboxRequest, user=Depends(verify_caller
 def get_user_profile(user=Depends(verify_caller)):
     uid = user["uid"]
     purge_old_trash(uid)
-    profile = read_profile(uid)
+
+    # Who the person is now comes from Indo Account. Their answer is the truth; the local
+    # record is only read while their side is switched off, so nothing breaks in between.
+    from shared import identity
+
+    profile = None
+    kind = str(user.get("kind") or "personal")
+    answer = identity.profile(uid, kind)
+    if isinstance(answer, dict) and answer.get("eyemail_id"):
+        profile = read_profile(uid) or {}
+        profile = dict(profile)
+        profile["email"] = answer.get("eyemail_id")
+        profile["accountType"] = kind
+        if answer.get("secondary_email"):
+            profile["recoveryEmail"] = answer.get("secondary_email")
+        app_item = identity.app_item(uid, kind) or {}
+        for field in ("plan", "planRenewalAt", "storageUsedBytes", "storageLimitBytes"):
+            if app_item.get(field) is not None:
+                profile[field] = app_item[field]
+        if not read_profile(uid):
+            profile.setdefault("createdAt", answer.get("created_at"))
+            profile.setdefault("storageUsedBytes", 0)
+            profile.setdefault("storageLimitBytes", 1024 ** 3)
+
+    if profile is None:
+        profile = read_profile(uid)
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found in Realtime Database")
 
@@ -167,8 +192,16 @@ def get_user_profile(user=Depends(verify_caller)):
     used, limit, _full = storage_state(profile)
     used += _draft_bytes(uid)
     profile = dict(profile)
-    profile["storageUsedBytes"] = used
-    profile["storageLimitBytes"] = limit
+    # Their app item is the truth about the plan and the space. The local numbers are only
+    # the fallback while their side is switched off.
+    from shared import identity
+
+    app_item = identity.app_item(uid, str(user.get("kind") or "personal")) or {}
+    profile["storageUsedBytes"] = app_item.get("storageUsedBytes", used)
+    profile["storageLimitBytes"] = app_item.get("storageLimitBytes", limit)
+    for field in ("plan", "planRenewalAt", "connectorLink"):
+        if app_item.get(field) is not None:
+            profile[field] = app_item[field]
     return {"profile": profile}
 
 
