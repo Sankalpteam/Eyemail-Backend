@@ -50,7 +50,7 @@ export default {
 
     // BACKEND_URL is not a secret, so it has a safe default and you do not
     // have to type it in the dashboard.
-    const backendUrl = (env.BACKEND_URL || "https://eyemail-backend.onrender.com").replace(/\/+$/, "");
+    const backendUrl = (env.BACKEND_URL || "https://eyemailmcp.indoworkspace.in").replace(/\/+$/, "");
 
     if (!env.WEBHOOK_SECRET) {
       // Misconfigured worker: defer the message instead of losing it.

@@ -9,7 +9,7 @@ prints what to put in Render's environment:
 What it makes:
   1. a bucket that holds the raw message for a few days
   2. a rule set with one rule: store the message in the bucket, then tell us about it
-  3. an SNS topic that calls https://eyemail-backend.onrender.com/webhook/ses
+  3. an SNS topic that calls https://eyemailmcp.indoworkspace.in/webhook/ses
   4. the domain as an SES identity, so Amazon accepts mail for it
 
 The bucket and the rule are what turn "the domain is verified" into "mail actually arrives".
@@ -25,7 +25,7 @@ REGION = os.environ.get("AWS_REGION", "ap-south-1")
 BUCKET = os.environ.get("SES_BUCKET", "eyemail-inbound")
 TOPIC = os.environ.get("SES_TOPIC", "eyemail-inbound-events")
 RULESET = os.environ.get("SES_RULESET", "eyemail-inbound")
-WEBHOOK = os.environ.get("SES_WEBHOOK_URL", "https://eyemail-backend.onrender.com/webhook/ses")
+WEBHOOK = os.environ.get("SES_WEBHOOK_URL", "https://eyemailmcp.indoworkspace.in/webhook/ses")
 
 
 def main():
