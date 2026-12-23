@@ -249,7 +249,12 @@ def indo_exchange(payload: dict, response: Response):
         who = identity.token_still_good(token) or {}
         address = str(who.get("user_id") or who.get("eyemail_id") or who.get("email") or "").strip().lower()
     if "@" not in address:
-        raise HTTPException(status_code=400, detail="The token came back but its owner could not be read.")
+        # Name the fields, never the values: enough to see what came back, nothing secret.
+        fields = ", ".join(sorted(str(k) for k in answer.keys())) or "none"
+        raise HTTPException(
+            status_code=400,
+            detail=f"The token came back but its owner could not be read. Fields: {fields}",
+        )
 
     # Our own session, for our own pages, with the token kept server side only.
     response.set_cookie(
