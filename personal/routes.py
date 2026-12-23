@@ -221,14 +221,20 @@ def indo_exchange(payload: dict, response: Response):
         raise HTTPException(status_code=503, detail="Sign in is not connected yet.")
 
     answer = identity.exchange_code(code)
+    if isinstance(answer, dict) and answer.get("status"):
+        # Their refusal, passed on as it came, so the browser is not left guessing.
+        raise HTTPException(
+            status_code=400,
+            detail=f"Indo Account answered {answer.get('status')}: {str(answer.get('body') or '')[:200]}",
+        )
     if not isinstance(answer, dict) or not answer.get("access_token"):
-        raise HTTPException(status_code=400, detail="This code is no longer valid.")
+        raise HTTPException(status_code=400, detail="No token came back for this code.")
 
     token = str(answer["access_token"])
     who = identity.token_still_good(token) or {}
     address = str(who.get("user_id") or who.get("eyemail_id") or who.get("email") or "").strip().lower()
     if "@" not in address:
-        raise HTTPException(status_code=400, detail="This code is no longer valid.")
+        raise HTTPException(status_code=400, detail="The token came back but its owner could not be read.")
 
     # Our own session, for our own pages, with the token kept server side only.
     response.set_cookie(

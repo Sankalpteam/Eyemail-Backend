@@ -20,8 +20,12 @@ def enabled() -> bool:
     return bool(INDO_ACCOUNT_URL and INDO_INTERNAL_KEY)
 
 
-def _call(method: str, path: str, kind: str, body=None):
-    """One call, one answer. None when the bridge is off or the answer is not a success."""
+def _call(method: str, path: str, kind: str, body=None, raw: bool = False):
+    """One call, one answer. None when the bridge is off or the answer is not a success.
+
+    With raw=True the whole answer comes back as (status, body) even when it failed, which is
+    what a diagnosis needs.
+    """
     if not enabled():
         return None
     headers = {
@@ -41,7 +45,9 @@ def _call(method: str, path: str, kind: str, body=None):
         print(f"[identity] {method} {path} failed: {error}", flush=True)
         return None
     if res.status_code >= 400:
-        print(f"[identity] {method} {path} answered {res.status_code}", flush=True)
+        print(f"[identity] {method} {path} answered {res.status_code}: {res.text[:200]}", flush=True)
+        if raw:
+            return {"status": res.status_code, "body": res.text[:300]}
         return None
     try:
         return res.json()
@@ -84,6 +90,7 @@ def exchange_code(code: str):
         "/api/v1/internal/token",
         "personal",
         {"code": code, "client_id": INDO_CLIENT_ID, "scope": INDO_SCOPE},
+        raw=True,
     )
 
 
