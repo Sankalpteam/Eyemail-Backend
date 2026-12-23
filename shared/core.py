@@ -45,10 +45,11 @@ except Exception:  # pragma: no cover
 
 from firebase_admin import credentials, auth, firestore, db as rtdb
 
-RTDB_URL = os.environ.get(
-    "FIREBASE_DATABASE_URL",
-    "https://eyemail-c3398-default-rtdb.asia-southeast1.firebasedatabase.app"
-).rstrip("/")
+# No default: the old database is gone, and a stale address here would answer as if the
+# person had no record. Empty means Realtime Database is not in use, and every read returns
+# nothing instead of failing.
+RTDB_URL = os.environ.get("FIREBASE_DATABASE_URL", "").strip().rstrip("/")
+RTDB_ON = bool(RTDB_URL)
 
 if not firebase_admin._apps:
     sa_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON")
@@ -59,7 +60,44 @@ if not firebase_admin._apps:
         cred = credentials.Certificate("serviceAccountKey.json")
     else:
         raise RuntimeError("Missing FIREBASE_SERVICE_ACCOUNT_JSON environment variable.")
-    firebase_admin.initialize_app(cred, {"databaseURL": RTDB_URL})
+    options = {"databaseURL": RTDB_URL} if RTDB_ON else {}
+    firebase_admin.initialize_app(cred, options)
+
+
+class _OffRef:
+    """A stand-in for a database that is not in use.
+
+    Every call answers as "nothing here" and every write is dropped, so a route that still
+    reaches for Realtime Database cannot fail the request; it simply finds no record.
+    """
+
+    def get(self):
+        return None
+
+    def set(self, _value):
+        return None
+
+    def update(self, _value):
+        return None
+
+    def delete(self):
+        return None
+
+    def push(self, _value=None):
+        class _Done:
+            key = "off"
+        return _Done()
+
+    def child(self, _name):
+        return self
+
+    def transaction(self, _fn):
+        return None
+
+
+if not RTDB_ON:
+    rtdb.reference = lambda _path="": _OffRef()
+
 
 fs_db = firestore.client()
 
