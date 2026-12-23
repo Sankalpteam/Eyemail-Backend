@@ -1866,7 +1866,11 @@ def uid_for_address(address: str) -> str:
         if record and record.uid:
             return str(record.uid).strip().lower()
     except Exception as error:
-        print(f"[identity] login record lookup failed for {address}: {error}", flush=True)
+        # No Firebase login any more: a mailbox is now keyed by its own address, which is
+        # the uid the Indo Account sign in gives us, so the address itself is the owner.
+        print(f"[identity] no login record for {address} ({error}); using the address as the uid",
+              flush=True)
+        return address
     try:
         name = rtdb_safe_key(address.split("@")[0])
         return resolve_uid(rtdb.reference(f"usernames/{name}").get())
