@@ -68,3 +68,42 @@ def update_app(address: str, fields: dict, kind: str = "personal"):
 def revoke_sessions(address: str, kind: str = "personal", every: bool = False):
     tail = "/sessions/all" if every else "/sessions"
     return _call("DELETE", f"/api/v1/internal/apps/eyemail/{address}{tail}", kind)
+
+INDO_CLIENT_ID = os.environ.get("INDO_CLIENT_ID", "EYEMAIL").strip()
+INDO_SCOPE = os.environ.get("INDO_SCOPE", "profile email").strip()
+
+
+def exchange_code(code: str):
+    """Trade the one-time code from their sign in for a token.
+
+    The code is single use and lives a minute, so this is called once, from our server, and
+    never from the browser.
+    """
+    return _call(
+        "POST",
+        "/api/v1/internal/token",
+        "personal",
+        {"code": code, "client_id": INDO_CLIENT_ID, "scope": INDO_SCOPE},
+    )
+
+
+def token_still_good(token: str):
+    """Ask whether a token we hold is still valid, and who it belongs to."""
+    if not enabled():
+        return None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-Internal-Key": INDO_INTERNAL_KEY,
+        "X-Account-Kind": "personal",
+    }
+    try:
+        res = requests.get(f"{INDO_ACCOUNT_URL}/api/v1/internal/token", headers=headers, timeout=INDO_TIMEOUT)
+    except Exception as error:
+        print(f"[identity] token check failed: {error}", flush=True)
+        return None
+    if res.status_code != 200:
+        return None
+    try:
+        return res.json()
+    except Exception:
+        return None

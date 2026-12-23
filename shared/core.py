@@ -22,7 +22,7 @@ from email.utils import parseaddr, getaddresses
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response
+from fastapi import Cookie, FastAPI, HTTPException, Header, Depends, Request, Response
 
 from fastapi.responses import JSONResponse, RedirectResponse
 
@@ -262,14 +262,23 @@ def _indo_whoami(token: str, kind: str = ""):
         print(f"[identity] could not ask Indo-Account: {error}", flush=True)
         return None
 
-def verify_caller(authorization: str = Header(None), x_account_kind: str = Header(None)):
+def verify_caller(
+    authorization: str = Header(None),
+    x_account_kind: str = Header(None),
+    eyemail_session: str = Cookie(None),
+):
     """Who is calling. Firebase today, Indo-Account as well once it is switched on.
 
-    One place, so the day the identity service changes, no route has to be touched.
+    One place, so the day the identity service changes, no route has to be touched. A
+    session set by the code exchange counts as a credential too, so a page that came back
+    from Indo Account does not have to hold a Firebase token as well.
     """
-    if not authorization or not authorization.startswith("Bearer "):
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split("Bearer ")[1].strip()
+    elif eyemail_session:
+        token = eyemail_session.strip()
+    else:
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    token = authorization.split("Bearer ")[1].strip()
     kind = (x_account_kind or "").strip().lower()
     if kind and kind not in ACCOUNT_KINDS:
         raise HTTPException(status_code=400, detail="Say personal or business.")
@@ -278,6 +287,14 @@ def verify_caller(authorization: str = Header(None), x_account_kind: str = Heade
         claims = auth.verify_id_token(token)
     except Exception:
         claims = None
+
+    if claims is None and eyemail_session:
+        from shared import identity
+
+        answer = identity.token_still_good(token) or {}
+        address = str(answer.get("user_id") or answer.get("eyemail_id") or "").strip().lower()
+        if answer.get("valid") and "@" in address:
+            claims = {"uid": address, "email": address, "source": "indo-session"}
 
     if claims is None:
         address = _indo_whoami(token, kind)
