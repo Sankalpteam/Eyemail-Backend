@@ -1,7 +1,7 @@
 """The routes of one side. Shared helpers come from core; nothing here is imported by
 the other side, so a change on one side cannot break the other."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 
 from shared.core import *  # noqa: F401,F403  the shared helpers and settings
 
@@ -203,6 +203,44 @@ def get_user_profile(user=Depends(verify_caller)):
         if app_item.get(field) is not None:
             profile[field] = app_item[field]
     return {"profile": profile}
+
+
+@router.post("/api/auth/indo-exchange")
+def indo_exchange(payload: dict, response: Response):
+    """Swap the one-time code from Indo Account for a session of our own.
+
+    The person typed their password on their page, never here. What reaches us is a code that
+    lives sixty seconds and works once, so nothing secret passes through this server.
+    """
+    from shared import identity
+
+    code = str((payload or {}).get("code") or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail="No code was given.")
+    if not identity.enabled():
+        raise HTTPException(status_code=503, detail="Sign in is not connected yet.")
+
+    answer = identity.exchange_code(code)
+    if not isinstance(answer, dict) or not answer.get("access_token"):
+        raise HTTPException(status_code=400, detail="This code is no longer valid.")
+
+    token = str(answer["access_token"])
+    who = identity.token_still_good(token) or {}
+    address = str(who.get("eyemail_id") or who.get("email") or "").strip().lower()
+    if "@" not in address:
+        raise HTTPException(status_code=400, detail="This code is no longer valid.")
+
+    # Our own session, for our own pages, with the token kept server side only.
+    response.set_cookie(
+        "eyemail_session",
+        token,
+        max_age=int(answer.get("expires_in") or 3600),
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"address": address, "expires_in": answer.get("expires_in")}
 
 
 @router.post("/api/auth/signup")
