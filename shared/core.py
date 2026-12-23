@@ -297,8 +297,20 @@ def verify_caller(
             claims = {"uid": address, "email": address, "source": "indo-session"}
 
     if claims is None:
-        address = _indo_whoami(token, kind)
-        if not address:
+        # Their internal check is the one that knows a token from the code exchange, and it
+        # names the address as eyemail_id. /me is only a fallback for their browser tokens.
+        address = ""
+        try:
+            from shared import identity
+
+            status, body = identity.token_still_good(token, with_status=True)
+            if status == 200 and isinstance(body, dict):
+                address = str(body.get("eyemail_id") or "").strip().lower()
+        except Exception:
+            address = ""
+        if "@" not in address:
+            address = _indo_whoami(token, kind) or ""
+        if "@" not in address:
             raise HTTPException(status_code=401, detail="Invalid or expired sign in")
         claims = {"uid": address, "email": address, "source": "indo-account"}
 
