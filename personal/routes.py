@@ -231,8 +231,12 @@ def indo_exchange(payload: dict, response: Response):
         raise HTTPException(status_code=400, detail="No token came back for this code.")
 
     token = str(answer["access_token"])
-    who = identity.token_still_good(token) or {}
-    address = str(who.get("user_id") or who.get("eyemail_id") or who.get("email") or "").strip().lower()
+    # Their answer already names the person, so no second call is needed to learn it. The
+    # check is only a fallback for an answer that leaves it out.
+    address = str(answer.get("user_id") or answer.get("eyemail_id") or "").strip().lower()
+    if "@" not in address:
+        who = identity.token_still_good(token) or {}
+        address = str(who.get("user_id") or who.get("eyemail_id") or who.get("email") or "").strip().lower()
     if "@" not in address:
         raise HTTPException(status_code=400, detail="The token came back but its owner could not be read.")
 
