@@ -245,15 +245,22 @@ def indo_exchange(payload: dict, response: Response):
             if isinstance(value, str) and "@" in value and " " not in value:
                 address = value.strip().lower()
                 break
+    check_status = 0
     if "@" not in address:
-        who = identity.token_still_good(token) or {}
+        check_status, who = identity.token_still_good(token, with_status=True)
+        who = who or {}
         address = str(who.get("user_id") or who.get("eyemail_id") or who.get("email") or "").strip().lower()
     if "@" not in address:
-        # Name the fields, never the values: enough to see what came back, nothing secret.
+        # Name the fields and the shape, never the values: enough to see what came back.
         fields = ", ".join(sorted(str(k) for k in answer.keys())) or "none"
+        owner = answer.get("user_id")
+        shape = f"{type(owner).__name__}, has@={'@' in str(owner)}, len={len(str(owner or ''))}"
         raise HTTPException(
             status_code=400,
-            detail=f"The token came back but its owner could not be read. Fields: {fields}",
+            detail=(
+                f"The token came back but its owner could not be read. Fields: {fields}. "
+                f"user_id: {shape}. Token check: HTTP {check_status}."
+            ),
         )
 
     # Our own session, for our own pages, with the token kept server side only.

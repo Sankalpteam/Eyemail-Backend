@@ -94,10 +94,10 @@ def exchange_code(code: str):
     )
 
 
-def token_still_good(token: str):
+def token_still_good(token: str, with_status: bool = False):
     """Ask whether a token we hold is still valid, and who it belongs to."""
     if not enabled():
-        return None
+        return (0, None) if with_status else None
     headers = {
         "Authorization": f"Bearer {token}",
         "X-Internal-Key": INDO_INTERNAL_KEY,
@@ -109,8 +109,9 @@ def token_still_good(token: str):
         print(f"[identity] token check failed: {error}", flush=True)
         return None
     if res.status_code != 200:
-        return None
+        return (res.status_code, None) if with_status else None
     try:
-        return res.json()
+        body = res.json()
     except Exception:
-        return None
+        body = None
+    return (res.status_code, body) if with_status else body
