@@ -1319,6 +1319,8 @@ def internal_send_mail(payload: InternalSendMailRequest, _=Depends(verify_intern
     if to_email.endswith(f"@{DOMAIN_NAME}"):
         target_uid = uid_for_address(to_email)
         if not target_uid:
+            # Say what was looked for, so the log answers "why was it not delivered".
+            print(f"[internal-mail] no login record for {to_email}", flush=True)
             raise HTTPException(status_code=404, detail="Eyemail recipient does not exist")
 
         target_profile = read_profile(target_uid)

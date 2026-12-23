@@ -1865,8 +1865,8 @@ def uid_for_address(address: str) -> str:
         record = auth.get_user_by_email(address)
         if record and record.uid:
             return str(record.uid).strip().lower()
-    except Exception:
-        pass
+    except Exception as error:
+        print(f"[identity] login record lookup failed for {address}: {error}", flush=True)
     try:
         name = rtdb_safe_key(address.split("@")[0])
         return resolve_uid(rtdb.reference(f"usernames/{name}").get())
