@@ -1038,6 +1038,13 @@ async def mcp_endpoint(request: Request, token: str = ""):
             status_code=401,
             content={"error": ("This connector address is not valid any more. Open Eyemail, "
                                "Settings, Connections, and copy the address shown there.")},
+            # What the protocol expects on a 401: the client then reads our discovery
+            # document instead of guessing where the sign in lives.
+            headers={
+                "WWW-Authenticate": (
+                    f'Bearer resource_metadata="{_oauth_base()}/.well-known/oauth-protected-resource"'
+                )
+            },
         )
 
     # The last call used to be kept here for support. Nobody read it, so it is not written.
