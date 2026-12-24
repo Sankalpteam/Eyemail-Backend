@@ -498,6 +498,7 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
         confirming = body.get("Type") == "SubscriptionConfirmation" and confirm_url.startswith(
             "https://sns.") and ".amazonaws.com/" in confirm_url
         if not confirming:
+            SES_HITS["lastStatus"] = "403 signature"
             raise HTTPException(status_code=403, detail="Unauthorized.")
 
     event = body
@@ -526,6 +527,7 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
     if isinstance(recipients, str):
         recipients = [recipients]
     if not recipients:
+        SES_HITS["lastStatus"] = "400 no recipient"
         raise HTTPException(status_code=400, detail="The notification names no recipient.")
 
     raw_text = ""
@@ -548,6 +550,7 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
         raw_text = str(event.get("raw") or event.get("content") or "")
 
     if not raw_text:
+        SES_HITS["lastStatus"] = "400 no content"
         raise HTTPException(status_code=400, detail="There was no message to read.")
 
     msg = Parser(policy=policy.default).parsestr(raw_text)
@@ -594,12 +597,14 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
                 timeout=20,
             )
             if answer.status_code >= 300:
+                SES_HITS["lastStatus"] = f"inbound {answer.status_code}: {answer.text[:100]}"
                 print(f"[ses] inbound refused {to_addr}: {answer.status_code} {answer.text[:120]}", flush=True)
                 continue
             delivered += 1
         except Exception as error:
             print(f"[ses] could not hand mail for {to_addr} on: {error}", flush=True)
 
+    SES_HITS["lastStatus"] = f"delivered {delivered}"
     return {"status": "stored", "delivered": delivered}
 
 
