@@ -910,7 +910,7 @@ def list_addresses(user=Depends(verify_caller)):
                     "kind": item.get("kind", "mailbox"),
                     "domain": item.get("domain", ""),
                 })
-    profile = read_profile(uid)
+    profile = mailbox_profile(uid, str(user.get("kind") or "personal"))
     main_address = str(profile.get("email") or "").lower()
     if main_address and not any(r["address"] == main_address for r in rows):
         rows.insert(0, {"address": main_address, "kind": "mailbox", "domain": DOMAIN_NAME})
