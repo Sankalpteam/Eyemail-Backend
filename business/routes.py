@@ -1670,6 +1670,24 @@ def billing_done(order: str = ""):
     """
     site = os.environ.get("SITE_URL", "https://eyemail.indoworkspace.in").rstrip("/")
     target = f"{site}/personal/mail/?settings=1"
+
+    # The provider is asked directly: a webhook that was never registered must not leave a
+    # paid plan ungranted. The answer is checked, never taken from the browser.
+    if order:
+        try:
+            found = fs_db.collection("billingOrders").document(order).get()
+            stored = (found.to_dict() or {}) if found.exists else None
+            if isinstance(stored, dict) and stored.get("status") != "paid":
+                answer = billing.fetch_order(order)
+                if str(answer.get("order_status") or "").upper() == "PAID":
+                    _settle_order({
+                        "orderId": order,
+                        "status": "PAID",
+                        "type": "PAYMENT_SUCCESS_WEBHOOK",
+                        "reference": str(answer.get("cf_payment_id") or ""),
+                    })
+        except Exception as exc:
+            print(f"[billing] return check failed for {order}: {exc}", flush=True)
     return Response(
         content=(
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" />"
@@ -1706,6 +1724,11 @@ async def cashfree_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Webhook body must be JSON.")
 
     info = billing.order_of(body)
+    return _settle_order(info)
+
+
+def _settle_order(info: dict):
+    """Grant what an order paid for, once. Used by the webhook and by the return page."""
     order_id = info["orderId"]
     order_doc = fs_db.collection("billingOrders").document(order_id)
     found = order_doc.get()
