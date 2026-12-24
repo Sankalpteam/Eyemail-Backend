@@ -25,23 +25,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-async def _start_connector_sweep():
-    """Clean the connector records on its own, every six hours.
-
-    A person should never have to run a command to keep this tidy, and a dead token should
-    not sit in the database until someone notices it.
-    """
-    async def sweep():
-        while True:
-            try:
-                cleanup_connector(dry=0, days=30, x_api_key=INTERNAL_API_SECRET)
-            except Exception as error:
-                print(f"[sweep] connector cleanup failed: {error}", flush=True)
-            await asyncio.sleep(6 * 3600)
-
-    if INTERNAL_API_SECRET:
-        asyncio.create_task(sweep())
+# The connector cleanup used to start here as a task every six hours. On a host that
+# scales to zero that task simply dies with the instance, so the same work is done by a
+# Cloud Scheduler job that calls POST /api/internal/cleanup-connector every six hours.
+# Nothing to start here.
 
 
 @app.options("/mcp/{token}")
