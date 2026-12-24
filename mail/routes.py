@@ -973,6 +973,7 @@ class DraftRequest(BaseModel):
     subject: str = ""
     body: str = ""
     cc: List[str] = Field(default_factory=list)
+    attachments: List[dict] = Field(default_factory=list)
 
 
 @router.post("/api/messages/draft")
@@ -998,6 +999,17 @@ def save_draft(payload: DraftRequest, user=Depends(verify_caller)):
         "read": True,
         "starred": False,
         "createdAt": now_iso,
+        # A draft keeps its files too, so closing the composer does not lose them.
+        "attachments": [
+            {
+                "key": str(f.get("key") or ""),
+                "name": str(f.get("name") or "file")[:120],
+                "size": int(f.get("size") or 0),
+                "type": str(f.get("type") or "application/octet-stream")[:80],
+            }
+            for f in (payload.attachments or [])
+            if isinstance(f, dict) and str(f.get("key") or "").startswith(f"{uid}/")
+        ],
     }
     try:
         added = fs_db.collection("users").document(uid).collection("emails").add(doc)
