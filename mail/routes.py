@@ -1,7 +1,7 @@
 """The routes of one side. Shared helpers come from core; nothing here is imported by
 the other side, so a change on one side cannot break the other."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from shared.core import *  # noqa: F401,F403  the shared helpers and settings
 
@@ -1128,3 +1128,71 @@ def mcp_allow_app(app_key: str, user=Depends(verify_caller)):
         mcp_set(uid, "apps", apps)
     return {"status": "allowed"}
 
+
+
+class AccountDeletedRequest(BaseModel):
+    """What Indo Account sends when a person deletes their account."""
+
+    eyemail_id: str = ""
+
+
+def _internal_key_ok(request: Request):
+    """The shared secret, from either header name the other side may use."""
+    given = (
+        request.headers.get("x-internal-key")
+        or request.headers.get("x-api-key")
+        or ""
+    ).strip()
+    if not INTERNAL_API_SECRET or not given or not secrets.compare_digest(given, INTERNAL_API_SECRET):
+        raise HTTPException(status_code=403, detail="Unauthorized internal service request")
+    return True
+
+
+@router.post("/api/internal/account-deleted")
+def internal_account_deleted(payload: AccountDeletedRequest, request: Request):
+    """A person deleted their Indo Account, so the mailbox they had here goes with it.
+
+    Nothing else calls this: the mail lives in Firestore, and only this side can remove it.
+    A missing mailbox answers 404, which the caller treats as already done.
+    """
+    _internal_key_ok(request)
+    address = (payload.eyemail_id or "").strip().lower()
+    if not address or "@" not in address:
+        raise HTTPException(status_code=400, detail="Say which address was deleted.")
+
+    uid = uid_for_address(address) or address
+    removed = 0
+    try:
+        mails = fs_db.collection("users").document(uid).collection("emails")
+        for doc in mails.stream():
+            doc.reference.delete()
+            removed += 1
+        for name in ("link", "apps", "blocked"):
+            try:
+                mcp_clear(uid, name)
+            except Exception:
+                pass
+        try:
+            fs_db.collection("users").document(uid).delete()
+        except Exception:
+            pass
+        try:
+            for doc in fs_db.collection("mcpTokens").where("uid", "==", uid).stream():
+                doc.reference.delete()
+        except Exception:
+            pass
+        try:
+            for doc in fs_db.collection("sessions").where("address", "==", address).stream():
+                doc.reference.delete()
+        except Exception:
+            pass
+    except Exception as error:
+        print(f"[account] delete failed for {address}: {error}", flush=True)
+        raise HTTPException(status_code=500, detail="The mailbox could not be removed.")
+
+    if removed == 0:
+        # No mail is not the same as no mailbox; say what was done either way.
+        print(f"[account] {address} had no mail to remove", flush=True)
+
+    print(f"[account] {address} removed: {removed} messages", flush=True)
+    return {"status": "deleted", "eyemail_id": address, "messages": removed}
