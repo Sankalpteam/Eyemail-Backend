@@ -263,21 +263,27 @@ def indo_exchange(payload: dict, response: Response):
             ),
         )
 
+    # The tokens stay on our side; the page is handed a short session name instead, so an
+    # hour later it can be refreshed without the person signing in again.
+    sid = session_new(
+        address,
+        token,
+        str(answer.get("refresh_token") or ""),
+        int(answer.get("expires_in") or 3600),
+    )
     # Our own session, for our own pages, with the token kept server side only.
     response.set_cookie(
         "eyemail_session",
-        token,
-        max_age=int(answer.get("expires_in") or 3600),
+        sid,
+        max_age=30 * 24 * 3600,
         httponly=True,
         secure=True,
         samesite="lax",
         path="/",
     )
-    # The token is also returned, so a page on our own site can use it as a bearer when a
-    # cross-site cookie is refused. It is kept in sessionStorage, not in a long lived store.
     return {
         "address": address,
-        "token": token,
+        "token": sid,
         "expires_in": answer.get("expires_in"),
     }
 

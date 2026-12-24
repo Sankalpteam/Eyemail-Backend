@@ -283,6 +283,14 @@ def verify_caller(
     if kind and kind not in ACCOUNT_KINDS:
         raise HTTPException(status_code=400, detail="Say personal or business.")
 
+    # A session name stands for the tokens kept on our side. The access token inside is
+    # replaced when it runs out, so a person is not signed out every hour.
+    if token.startswith("sess_"):
+        held_address, held_token = session_access(token)
+        if not held_token:
+            raise HTTPException(status_code=401, detail="Invalid or expired sign in")
+        token = held_token
+
     try:
         claims = auth.verify_id_token(token)
     except Exception:
@@ -1930,5 +1938,53 @@ def mailbox_profile(uid: str, kind: str = "personal") -> dict:
     if not profile.get("email"):
         profile["email"] = str(uid).lower()
     return profile
+
+def session_new(address: str, access: str, refresh: str, expires_in: int) -> str:
+    """Keep the tokens on our side and hand the page a short name for them.
+
+    The page never holds the access token itself, so a token that runs out can be replaced
+    on the server without the person noticing.
+    """
+    sid = "sess_" + secrets.token_urlsafe(24)
+    fs_db.collection("sessions").document(sid).set({
+        "address": address,
+        "access": access,
+        "refresh": refresh or "",
+        "expiresAt": int(time.time()) + int(expires_in or 3600),
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return sid
+
+
+def session_access(sid: str):
+    """(address, access token) for a session, refreshed when it is nearly out of time."""
+    from shared import identity
+
+    try:
+        ref = fs_db.collection("sessions").document(sid)
+        doc = ref.get()
+    except Exception as error:
+        print(f"[session] read failed {sid}: {error}", flush=True)
+        return None, None
+    if not doc.exists:
+        return None, None
+    data = doc.to_dict() or {}
+    address = str(data.get("address") or "")
+    access = str(data.get("access") or "")
+    refresh = str(data.get("refresh") or "")
+    expires_at = int(data.get("expiresAt") or 0)
+
+    if refresh and time.time() >= expires_at - 120:
+        answer = identity.refresh_access(refresh)
+        if isinstance(answer, dict) and answer.get("access_token"):
+            access = str(answer["access_token"])
+            ref.update({
+                "access": access,
+                "refresh": str(answer.get("refresh_token") or refresh),
+                "expiresAt": int(time.time()) + int(answer.get("expires_in") or 3600),
+            })
+        else:
+            print(f"[session] refresh refused for {address}: {answer}", flush=True)
+    return address, access
 
 __all__ = [name for name in dir() if not name.startswith("__")]

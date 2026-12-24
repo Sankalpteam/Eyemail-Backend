@@ -115,3 +115,16 @@ def token_still_good(token: str, with_status: bool = False):
     except Exception:
         body = None
     return (res.status_code, body) if with_status else body
+
+def refresh_access(refresh_token: str):
+    """Trade a refresh token for a new access token and a new refresh token.
+
+    Their refresh token is rotated: the one we send dies, so the new one has to be kept.
+    """
+    return _call(
+        "POST",
+        "/api/v1/internal/token/refresh",
+        "personal",
+        {"refresh_token": refresh_token, "client_id": INDO_CLIENT_ID},
+        raw=True,
+    )
