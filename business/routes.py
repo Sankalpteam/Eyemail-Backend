@@ -1558,7 +1558,10 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
 
     # A payment that was never completed is not a record worth keeping after a month.
     counts["staleOrders"] = 0
-    orders = rtdb.reference("billing_orders").get() or {}
+    try:
+        orders = {doc.id: (doc.to_dict() or {}) for doc in fs_db.collection("billingOrders").stream()}
+    except Exception:
+        orders = {}
     if isinstance(orders, dict):
         for order_id, order in list(orders.items()):
             if not isinstance(order, dict):
@@ -1575,7 +1578,7 @@ def cleanup_connector(dry: int = 1, days: int = 30, x_api_key: str = Header(None
                 continue
             counts["staleOrders"] += 1
             if not dry:
-                rtdb.reference(f"billing_orders/{order_id}").delete()
+                fs_db.collection("billingOrders").document(order_id).delete()
 
     return {"dryRun": bool(dry), "days": days, "removed": counts}
 
@@ -1638,7 +1641,7 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_calle
             detail=f"The payment could not be started. {str(exc)[:180]}",
         )
 
-    rtdb.reference(f"billing_orders/{order_id}").set({
+    fs_db.collection("billingOrders").document(order_id).set({
         "uid": uid,
         "plan": plan,
         "term": term,
@@ -1665,7 +1668,8 @@ def billing_done(order: str = ""):
     It also does not leave them on a dead page: they are taken to the panel, which asks the
     server whether the plan is on yet. The money is still confirmed by the webhook alone.
     """
-    target = f"{CONNECTOR_BASE_URL}/business/admin/payments/"
+    site = os.environ.get("SITE_URL", "https://eyemail.indoworkspace.in").rstrip("/")
+    target = f"{site}/personal/mail/?settings=1"
     return Response(
         content=(
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" />"
@@ -1703,7 +1707,9 @@ async def cashfree_webhook(request: Request):
 
     info = billing.order_of(body)
     order_id = info["orderId"]
-    stored = rtdb.reference(f"billing_orders/{order_id}").get()
+    order_doc = fs_db.collection("billingOrders").document(order_id)
+    found = order_doc.get()
+    stored = (found.to_dict() or {}) if found.exists else None
     if not isinstance(stored, dict):
         return {"status": "unknown order"}
 
@@ -1712,7 +1718,7 @@ async def cashfree_webhook(request: Request):
     paid = info["status"].upper() in ("SUCCESS", "PAID") or "SUCCESS" in info["type"].upper()
 
     if not paid:
-        rtdb.reference(f"billing_orders/{order_id}").update({"status": "not paid", "seen": info})
+        order_doc.update({"status": "not paid", "seen": info})
         return {"status": "not paid"}
 
     # A webhook can arrive twice; the second one must not extend the plan again.
@@ -1737,10 +1743,23 @@ async def cashfree_webhook(request: Request):
             _org_ref(company_extra, "storage/limitBytes").transaction(
                 lambda now_limit: int(now_limit or 0) + added
             )
-        rtdb.reference(f"billing_orders/{order_id}").update({
+        order_doc.update({
             "status": "paid", "paidAt": now.isoformat(), "granted": f"{quantity} GB added",
         })
         return {"status": "granted", "plan": "extra", "quantity": quantity}
+    # The space and the plan live on Indo Account's app item: that is where the mailbox
+    # reads its limit from, so the grant has to land there to be real.
+    try:
+        from shared import identity
+
+        identity.update_app(uid, {
+            "plan": plan,
+            "storageLimitBytes": plan_storage_bytes(plan),
+            "planEndsAt": ends,
+        }, str((current or {}).get("accountType") or "personal").lower() or "personal")
+    except Exception as exc:
+        print(f"[billing] app item grant failed for {uid}: {exc}", flush=True)
+
     if current:
         current["plan"] = plan
         current["planEndsAt"] = ends
@@ -1755,7 +1774,7 @@ async def cashfree_webhook(request: Request):
     if company:
         _org_ref(company, "plan").set(plan)
         _org_ref(company, "storage/limitBytes").set(plan_storage_bytes(plan))
-    rtdb.reference(f"billing_orders/{order_id}").update({
+    order_doc.update({
         "status": "paid",
         "paidAt": now.isoformat(),
         "reference": info["reference"],
