@@ -59,3 +59,13 @@ app.include_router(personal_router)
 app.include_router(business_router)
 app.include_router(mail_router)
 app.include_router(payments_router)
+
+@app.get("/")
+def root():
+    """The base address, so a client that checks the origin is not met with a 404."""
+    return {
+        "service": "eyemail",
+        "status": "ok",
+        "connector": "Use the address from Settings, Connections: /mcp/<your-token>",
+    }
+
