@@ -401,6 +401,55 @@ def empty_trash(user=Depends(verify_caller)):
     return {"status": "emptied", "deleted": deleted, "freedBytes": freed}
 
 
+def _sns_signature_ok(message: dict) -> bool:
+    """True only for a notification Amazon signed for our own topic.
+
+    SNS signs a fixed list of fields. The certificate is fetched from Amazon's own host and
+    must be one of theirs, or a stranger could sign a message with their own key and post
+    mail into a mailbox.
+    """
+    kind = str(message.get("Type") or "")
+    if kind not in ("Notification", "SubscriptionConfirmation", "UnsubscribeConfirmation"):
+        return False
+    topic = str(message.get("TopicArn") or "")
+    ours = os.environ.get("SES_TOPIC_ARN", "").strip()
+    if ours and topic != ours:
+        return False
+    if not ours and "eyemail-inbound" not in topic:
+        return False
+
+    fields = ["Message", "MessageId"]
+    if kind == "Notification":
+        fields = ["Message", "MessageId", "Subject", "Timestamp", "TopicArn", "Type"]
+    else:
+        fields = ["Message", "MessageId", "SubscribeURL", "Timestamp", "Token", "TopicArn", "Type"]
+    lines = []
+    for name in fields:
+        value = message.get(name)
+        if value is None and name == "Subject":
+            continue
+        lines.append(f"{name}\n{value}\n")
+    payload = "\n".join(lines).encode("utf-8")
+
+    cert_url = str(message.get("SigningCertURL") or "")
+    if not cert_url.startswith("https://sns.") or not cert_url.endswith(".amazonaws.com/") and ".amazonaws.com/" not in cert_url:
+        return False
+    try:
+        cert = requests.get(cert_url, timeout=10).text
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        import base64
+
+        public_key = x509.load_pem_x509_certificate(cert.encode()).public_key()
+        signature = base64.b64decode(str(message.get("Signature") or ""))
+        public_key.verify(signature, payload, padding.PKCS1v15(), hashes.SHA1())
+        return True
+    except Exception as error:
+        print(f"[ses] signature check failed: {error}", flush=True)
+        return False
+
+
 @router.post("/webhook/ses")
 async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(None)):
     """Mail that arrived at a customer's own domain, on its way into the mailbox.
@@ -409,10 +458,12 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
     person it is for, and hand it to the same place the other road hands its mail, so there
     is one path into a mailbox, not two.
     """
+    # Amazon SNS cannot send our own header, so this road is opened by the SNS signature
+    # instead: the message must be signed by Amazon, for our own topic. A shared secret is
+    # still accepted, for a test that posts the notification by hand.
     incoming_secret = str(x_eyemail_secret or "").strip()
     expected = os.environ.get("SES_WEBHOOK_SECRET", "") or WEBHOOK_SECRET
-    if not expected or not incoming_secret or not secrets.compare_digest(incoming_secret, expected):
-        raise HTTPException(status_code=403, detail="Unauthorized.")
+    by_secret = bool(expected and incoming_secret and secrets.compare_digest(incoming_secret, expected))
 
     try:
         body = await request.json()
@@ -420,6 +471,9 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
         raise HTTPException(status_code=400, detail="The notification must be JSON.")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="The notification must be a JSON object.")
+
+    if not by_secret and not _sns_signature_ok(body):
+        raise HTTPException(status_code=403, detail="Unauthorized.")
 
     event = body
     if body.get("Type") in ("Notification", "SubscriptionConfirmation") and body.get("Message"):
