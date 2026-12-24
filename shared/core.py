@@ -1676,20 +1676,25 @@ def _clean_outgoing(body: str) -> str:
                 return f"{head.rstrip()}\n\n{marker}\n{plain.strip()}\n"
     return text
 
-def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
-    """Send it the way the mailbox would, and keep a copy in Sent."""
+def _mcp_send_now(uid: str, to: str, subject: str, body: str):
+    """Send it the way the mailbox would, and keep a copy in Sent.
+
+    Answers (True, "") when it left, and (False, reason) when it did not, so the app can
+    tell the person what went wrong instead of guessing.
+    """
     profile = read_profile(uid)
     sender_email = str(profile.get("email", "")).lower()
     sender_name = profile.get("name", sender_email.split("@")[0])
-    used, _limit, full = storage_state(profile)
+    used, limit, full = storage_state(profile)
     if full:
-        return False
+        return False, "The mailbox is full, so the mail was not sent. Free some space first."
     body = _clean_outgoing(body)
     try:
         send_via_brevo(sender_name, sender_email, to, subject, body)
     except Exception as exc:
         print(f"[mcp] send failed for {sender_email}: {exc}", flush=True)
-        return False
+        detail = str(exc)[:200]
+        return False, f"The mail provider refused the message: {detail}"
 
     now_iso = datetime.now(timezone.utc).isoformat()
     fs_db.collection("users").document(uid).collection("emails").add({
@@ -1705,7 +1710,7 @@ def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
     company = str((read_profile(uid) or {}).get("orgDomain") or "")
     if company:
         _org_add_used(company, uid, size)
-    return True
+    return True, ""
 
 def _mcp_draft(uid: str, to: str, subject: str, body: str):
     """Keep the mail as a draft, and put it in the queue that waits for a person."""

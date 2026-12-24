@@ -1,10 +1,15 @@
-"""reply_mail: an answer that still waits for the person's yes."""
+"""reply_mail: an answer that goes out at once and says whether it did.
+
+The person already allowed this app to send, so a reply is sent, not parked. The answer
+carries the outcome, and the reason when it did not leave.
+"""
 
 TOOL = {
     "name": "reply_mail",
     "description": (
-        "Prepare a reply to one mail and put it in the approval queue. It is not sent: the "
-        "person reads it in Eyemail and presses Send."
+        "Send a reply to one mail, right now, quoting the original under it. The answer says "
+        "whether it was sent, and why not when it failed. There is nothing to approve and "
+        "nothing waiting in a queue."
     ),
     "inputSchema": {
         "type": "object",
@@ -30,7 +35,10 @@ async def run(ctx, args):
     if not subject.lower().startswith("re:"):
         subject = f"Re: {subject}"
     quoted = f"\n\n---------- Original ----------\n{original.get('body') or ''}"
-    if ctx.send_now(to, subject, body + quoted):
+
+    sent, reason = ctx.send_now(to, subject, body + quoted)
+    if sent:
         return f"Sent the reply to {to}, subject '{subject}'."
     ctx.draft(to, subject, body + quoted)
-    return ("The reply did not go through, so it is in Drafts. Nothing else was queued.")
+    return (f"NOT sent. {reason} The reply is in Drafts so the words are not lost. "
+            "Tell the person it did not send and why.")

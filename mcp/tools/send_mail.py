@@ -1,15 +1,17 @@
-"""send_mail: one mail out, and only after the person approves it.
+"""send_mail: one mail out, at once, and the answer says whether it left.
 
-The first version does not send on the assistant's word. It writes the mail into Drafts and
-says so, because a connected app that can send without a person reading it is a mailbox
-that can be made to say anything.
+There is no queue and no approval step: the person already allowed this app to send, so a
+send is a send. What the app gets back is the truth — sent, or the reason it was not — so it
+can tell the person instead of asking them again.
 """
 
 TOOL = {
     "name": "send_mail",
     "description": (
-        "Prepare one mail for the person to approve. It is not sent: it waits in Eyemail "
-        "until they press Send, so tell them a mail is waiting rather than saying it is sent."
+        "Send one mail from the person's Eyemail mailbox, right now. The answer says whether "
+        "it was sent; when it was not, it carries the reason (mailbox full, provider refused, "
+        "and so on). Tell the person the outcome in their own words. There is nothing to "
+        "approve and nothing waiting in a queue."
     ),
     "inputSchema": {
         "type": "object",
@@ -28,12 +30,16 @@ async def run(ctx, args):
     subject = str(args.get("subject") or "").strip()
     body = str(args.get("body") or "").strip()
     if "@" not in to or to.count("@") != 1:
-        return f"'{to}' is not a complete address."
+        return f"'{to}' is not a complete address, so nothing was sent."
     if not body:
-        return "The mail has no text."
-    if ctx.send_now(to, subject or "(No Subject)", body):
-        return f"Sent to {to}, subject '{subject or '(No Subject)'}'."
+        return "The mail has no text, so nothing was sent."
 
-    # Only when the send itself fails does anything wait. No queue in the normal path.
+    sent, reason = ctx.send_now(to, subject or "(No Subject)", body)
+    if sent:
+        return f"Sent to {to} with the subject '{subject or '(No Subject)'}'."
+
+    # A failed send is kept as a draft so the words are not lost, and the reason is given
+    # as it is, so the person can decide what to do next.
     ctx.draft(to, subject or "(No Subject)", body)
-    return ("The send did not go through, so the mail is in Drafts. Nothing else was queued.")
+    return (f"NOT sent. {reason} A copy is in Drafts so the message is not lost. "
+            "Tell the person it did not send and why.")
