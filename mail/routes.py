@@ -424,6 +424,14 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
     event = body
     if body.get("Type") in ("Notification", "SubscriptionConfirmation") and body.get("Message"):
         if body["Type"] == "SubscriptionConfirmation":
+            # SNS only counts a subscription once the endpoint visits its SubscribeURL.
+            url = str(body.get("SubscribeURL") or "")
+            if url.startswith("https://"):
+                try:
+                    requests.get(url, timeout=10)
+                    print("[ses] subscription confirmed", flush=True)
+                except Exception as error:
+                    print(f"[ses] could not confirm the subscription: {error}", flush=True)
             return {"status": "confirmed"}
         try:
             event = _json.loads(body["Message"])
