@@ -11,9 +11,9 @@ router = APIRouter()
 def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
     uid = user["uid"]
     user_ref = rtdb.reference(root_path(uid))
-    user_data = read_profile(uid)
+    user_data = mailbox_profile(uid, str(user.get("kind") or "personal"))
 
-    if not user_data:
+    if not user_data or not user_data.get("email"):
         raise HTTPException(status_code=404, detail="Sender Eyemail profile not found")
 
     sender_email = user_data.get("email", "").lower()

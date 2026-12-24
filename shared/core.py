@@ -1906,4 +1906,29 @@ def storage_fits(uid: str, size: int, kind: str = "personal") -> tuple:
     used, limit = storage_figures(uid, kind)
     return (used + int(size) <= limit), used, limit
 
+def mailbox_profile(uid: str, kind: str = "personal") -> dict:
+    """The record a route works from: local facts where they exist, Indo Account on top.
+
+    The Realtime Database that used to hold this is gone, so the identity service answers
+    for the address, the name and the plan, and anything only the local record knew keeps
+    its default instead of failing the request.
+    """
+    profile = dict(read_profile(uid) or {})
+    from shared import identity
+
+    answer = identity.profile(uid, kind)
+    if isinstance(answer, dict) and answer.get("eyemail_id"):
+        profile["email"] = str(answer.get("eyemail_id")).strip().lower()
+        profile["name"] = answer.get("full_name") or profile.get("name") or ""
+        if answer.get("secondary_email"):
+            profile["recoveryEmail"] = answer.get("secondary_email")
+    app = identity.app_item(uid, kind) or {}
+    for field in ("plan", "planRenewalAt", "storageUsedBytes", "storageLimitBytes", "connectorLink"):
+        if app.get(field) is not None:
+            profile[field] = app[field]
+    profile.setdefault("accountType", kind)
+    if not profile.get("email"):
+        profile["email"] = str(uid).lower()
+    return profile
+
 __all__ = [name for name in dir() if not name.startswith("__")]
