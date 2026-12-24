@@ -22,6 +22,7 @@ BASE = "https://api.cashfree.com/pg" if ENV == "production" else "https://sandbo
 
 # What each plan costs and what it gives, in one place so the two cannot drift.
 PLAN_PRICES = {
+    "plus": 99,    # the one plan a personal mailbox can buy: Rs 99, 2 GB
     "basic": 49,
     "business": 99,
     "extra": 19,   # one more gigabyte, on top of any plan

@@ -118,6 +118,7 @@ FREE_STORAGE_LIMIT_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB Free Storage
 
 PLAN_STORAGE_BYTES = {
     "free": 1 * 1024 * 1024 * 1024,      # 1 GB
+    "plus": 2 * 1024 * 1024 * 1024,      # 2 GB, Rs 99, the personal plan
     "basic": 2 * 1024 * 1024 * 1024,     # 2 GB, Rs 49
     "business": 5 * 1024 * 1024 * 1024,  # 5 GB, Rs 99, with a domain
 }
