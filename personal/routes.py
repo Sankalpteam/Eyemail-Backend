@@ -901,20 +901,30 @@ def verify_signin_code(payload: SignInVerifyRequest):
     return {"status": "ok"}
 
 
+def _alias_rows(uid: str) -> list:
+    """The extra addresses this account added, kept beside the mailbox in Firestore."""
+    try:
+        return [
+            (doc.to_dict() or {})
+            for doc in fs_db.collection("users").document(uid).collection("aliases").stream()
+        ]
+    except Exception as error:
+        print(f"[addresses] list failed for {uid}: {error}", flush=True)
+        return []
+
+
 @router.get("/api/addresses")
 def list_addresses(user=Depends(verify_caller)):
     """Every address this account can send as and receive on."""
     uid = user["uid"]
-    stored = own_ref(uid, "addresses").get() or {}
     rows = []
-    if isinstance(stored, dict):
-        for item in stored.values():
-            if isinstance(item, dict) and item.get("address"):
-                rows.append({
-                    "address": item["address"],
-                    "kind": item.get("kind", "mailbox"),
-                    "domain": item.get("domain", ""),
-                })
+    for item in _alias_rows(uid):
+        if item.get("address"):
+            rows.append({
+                "address": item["address"],
+                "kind": item.get("kind", "mailbox"),
+                "domain": item.get("domain", ""),
+            })
     profile = mailbox_profile(uid, str(user.get("kind") or "personal"))
     main_address = str(profile.get("email") or "").lower()
     if main_address and not any(r["address"] == main_address for r in rows):
@@ -959,12 +969,13 @@ def add_address(payload: AddressRequest, user=Depends(verify_caller)):
     kind = "mailbox" if address == main_address else "alias"
 
     _address_index_set(address, uid, kind=kind, domain=domain)
-    rtdb.reference(f"users/{user_node(uid)}/addresses/{_safe_address(address)}").set({
-        "address": address,
-        "kind": kind,
-        "domain": domain,
-        "createdAt": datetime.now(timezone.utc).isoformat(),
-    })
+    fs_db.collection("users").document(uid).collection("aliases") \
+        .document(_safe_address(address)).set({
+            "address": address,
+            "kind": kind,
+            "domain": domain,
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+        })
     return {"status": "added", "address": address, "kind": kind}
 
 
@@ -978,8 +989,9 @@ def remove_address(payload: AddressRequest, user=Depends(verify_caller)):
         raise HTTPException(status_code=400, detail="That is the address you sign in with.")
     if _address_index_get(address) != uid:
         raise HTTPException(status_code=404, detail="That address is not on this account.")
-    rtdb.reference(f"addresses/{_safe_address(address)}").delete()
-    rtdb.reference(f"users/{user_node(uid)}/addresses/{_safe_address(address)}").delete()
+    fs_db.collection("addresses").document(_safe_address(address)).delete()
+    fs_db.collection("users").document(uid).collection("aliases") \
+        .document(_safe_address(address)).delete()
     return {"status": "removed", "address": address}
 
 
@@ -1111,11 +1123,14 @@ def oauth_authorization_server():
 def contacts_list(user=Depends(verify_caller)):
     """Every address this account has saved, newest name first."""
     uid = user["uid"]
-    stored = rtdb.reference(f"users/{user_node(uid)}/contacts").get() or {}
     rows = []
-    for key, item in (stored.items() if isinstance(stored, dict) else []):
-        if isinstance(item, dict) and item.get("email"):
-            rows.append({"email": item.get("email"), "name": item.get("name", "")})
+    try:
+        for doc in fs_db.collection("users").document(uid).collection("contacts").stream():
+            item = doc.to_dict() or {}
+            if item.get("email"):
+                rows.append({"email": item.get("email"), "name": item.get("name", "")})
+    except Exception as error:
+        print(f"[contacts] read failed for {uid}: {error}", flush=True)
     rows.sort(key=lambda r: str(r["name"] or r["email"]).lower())
     return {"contacts": rows}
 
@@ -1128,10 +1143,11 @@ def contacts_save(payload: ContactRequest, user=Depends(verify_caller)):
     if "@" not in email or len(email) > 254:
         raise HTTPException(status_code=400, detail="That is not a complete address.")
     name = str(payload.name or "").strip()[:80] or email.split("@")[0].replace(".", " ").replace("_", " ")
-    rtdb.reference(f"users/{user_node(uid)}/contacts/{_contact_key(email)}").update({
-        "email": email,
-        "name": name,
-        "savedAt": datetime.now(timezone.utc).isoformat(),
-    })
+    fs_db.collection("users").document(uid).collection("contacts") \
+        .document(_contact_key(email)).set({
+            "email": email,
+            "name": name,
+            "savedAt": datetime.now(timezone.utc).isoformat(),
+        })
     return {"status": "saved", "email": email, "name": name}
 
