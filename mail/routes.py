@@ -139,12 +139,19 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
     except Exception as exc:
         print(f"[trash] purge before send failed for {uid}: {exc}", flush=True)
 
-    sender_used, sender_limit, sender_full = storage_state(user_data)
+    # The space is kept on Indo Account's app item, so the check and the meter agree.
+    sender_used, sender_limit = storage_figures(uid)
+    sender_full = sender_used >= sender_limit
     if sender_full:
         raise HTTPException(
             status_code=507,
             detail=("Your storage is full. Empty Trash or delete some mail, "
                     "and sending works again."),
+        )
+    if sender_used + msg_size > sender_limit:
+        raise HTTPException(
+            status_code=507,
+            detail="This mail is bigger than the space left. Free some space, then send again.",
         )
 
     # CASE A: every recipient is @eyemail.in -> deliver inside, no Brevo call
@@ -156,10 +163,10 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
 
             target_user_ref = rtdb.reference(root_path(target_uid))
             target_profile = read_profile(target_uid) or {}
-            target_used = int(target_profile.get("storageUsedBytes", 0))
             # A full mailbox must behave the same whether the mail comes from outside or
             # from another Eyemail address, or the quota means nothing.
-            _t_used, _t_limit, target_full = storage_state(target_profile)
+            _t_used, _t_limit = storage_figures(target_uid)
+            target_full = (_t_used + msg_size) > _t_limit
             if target_full:
                 raise HTTPException(
                     status_code=507,
@@ -167,7 +174,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
                 )
 
             store_message(target_uid, "inbox", False, addr)
-            target_user_ref.update({"storageUsedBytes": target_used + msg_size})
+            storage_add(target_uid, msg_size)
             # An Eyemail to Eyemail mail to a company address counts in the pool too.
             _pool = str((target_profile or {}).get("orgDomain") or "")
             if _pool:
@@ -184,7 +191,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
                 pass
 
         store_message(uid, "sent", True, to_email)
-        user_ref.update({"storageUsedBytes": current_used + msg_size})
+        storage_add(uid, msg_size)
         _log_activity(uid, "sent", to_email)
 
         return {"status": "sent", "delivery": "internal", "to": to_email,
@@ -229,7 +236,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
     prune_daily(uid)
 
     store_message(uid, "sent", True, to_email)
-    user_ref.update({"storageUsedBytes": current_used + msg_size})
+    storage_add(uid, msg_size)
 
     return {"status": "sent", "delivery": "brevo", "to": to_email,
             "cc": cc_list,
@@ -262,9 +269,7 @@ def delete_messages(payload: DeleteMessagesRequest, user=Depends(verify_caller))
         deleted += 1
 
     if freed:
-        user_ref = rtdb.reference(f"users/{user_node(uid)}")
-        used = int((user_ref.get() or {}).get("storageUsedBytes", 0))
-        user_ref.update({"storageUsedBytes": max(0, used - freed)})
+        storage_add(uid, -freed)
 
     return {"status": "deleted", "deleted": deleted, "freedBytes": freed}
 
@@ -292,9 +297,7 @@ def empty_trash(user=Depends(verify_caller)):
             print(f"[trash] could not delete {doc.id}: {error}", flush=True)
 
     if freed:
-        user_ref = rtdb.reference(f"users/{user_node(uid)}")
-        current = int((user_ref.get() or {}).get("storageUsedBytes", 0))
-        user_ref.update({"storageUsedBytes": max(0, current - freed)})
+        storage_add(uid, -freed)
 
     return {"status": "emptied", "deleted": deleted, "freedBytes": freed}
 
@@ -573,11 +576,11 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     if str(target_profile.get("status") or "").lower() == "suspended" or target_profile.get("incoming") is False:
         raise HTTPException(status_code=403, detail=f"Mailbox {to_email} is not taking mail right now.")
 
-    _used, _limit, target_full = storage_state(target_profile)
-    if target_full:
+    _used, _limit = storage_figures(target_uid)
+    if _used >= _limit:
         # The sender is told the mailbox is full instead of losing the mail quietly.
         raise HTTPException(status_code=507, detail=f"Mailbox {to_email} is full.")
-    target_used = int(target_profile.get("storageUsedBytes", 0) or 0)
+    target_used = _used
 
     now_iso = datetime.now(timezone.utc).isoformat()
     snippet = re.sub(r"\s+", " ", body)[:120]
@@ -604,9 +607,9 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         **({"spamScore": score, "spamReasons": reasons} if target_folder == "spam" else {}),
         **({"truncated": True} if truncated else {}),
     })
+    storage_add(target_uid, msg_size)
     _fresh = read_profile(target_uid) or {}
     _fresh["storageUsedBytes"] = int(_fresh.get("storageUsedBytes", 0) or 0) + msg_size
-    write_profile(target_uid, _fresh)
     target_profile = _fresh
     _log_activity(target_uid, "received", sender_email)
     _maybe_vacation_reply(target_uid, to_email, sender_email, subject, target_profile)

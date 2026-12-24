@@ -1340,6 +1340,8 @@ def internal_send_mail(payload: InternalSendMailRequest, _=Depends(verify_intern
             "timestamp": firestore.SERVER_TIMESTAMP,
             "createdAt": now_iso,
         })
+        # The mail took space in that mailbox, so the counter moves there too.
+        storage_add(target_uid, len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256)
         return {"status": "sent", "delivery": "internal_free"}
 
     send_via_brevo(sender_name, f"noreply@{DOMAIN_NAME}", to_email, subject, body)

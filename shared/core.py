@@ -1602,7 +1602,7 @@ def _mcp_send_now(uid: str, to: str, subject: str, body: str) -> bool:
         "sentBy": "connected app",
     })
     size = len(body.encode()) + len(subject.encode()) + 256
-    rtdb.reference(f"users/{user_node(uid)}").update({"storageUsedBytes": used + size})
+    storage_add(uid, size)
     company = str((read_profile(uid) or {}).get("orgDomain") or "")
     if company:
         _org_add_used(company, uid, size)
@@ -1876,5 +1876,34 @@ def uid_for_address(address: str) -> str:
         return resolve_uid(rtdb.reference(f"usernames/{name}").get())
     except Exception:
         return ""
+
+def storage_figures(uid: str, kind: str = "personal") -> tuple:
+    """(used, limit) for a mailbox, read from Indo Account's app item.
+
+    That item is the truth about the plan and the space, so the check before a send and the
+    meter in the page read the same numbers.
+    """
+    from shared import identity
+
+    app = identity.app_item(uid, kind) or {}
+    used = int(app.get("storageUsedBytes") or 0)
+    limit = int(app.get("storageLimitBytes") or 0) or plan_storage_bytes(app.get("plan") or "free")
+    return used, limit
+
+
+def storage_add(uid: str, delta: int, kind: str = "personal") -> int:
+    """Move the counter by delta and return the new value. Never below zero."""
+    from shared import identity
+
+    used, _limit = storage_figures(uid, kind)
+    fresh = max(0, used + int(delta))
+    identity.update_app(uid, {"storageUsedBytes": fresh}, kind)
+    return fresh
+
+
+def storage_fits(uid: str, size: int, kind: str = "personal") -> tuple:
+    """(fits, used, limit): whether this mail can be added without passing the ceiling."""
+    used, limit = storage_figures(uid, kind)
+    return (used + int(size) <= limit), used, limit
 
 __all__ = [name for name in dir() if not name.startswith("__")]
