@@ -837,6 +837,33 @@ def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(ver
     return {"folder": wanted, "total": len(rows), "messages": rows[:take]}
 
 
+@router.post("/api/messages/update")
+def update_message(payload: dict, user=Depends(verify_caller)):
+    """Change one mail: read, starred, folder, labels.
+
+    The page used to write these straight to Firestore, which needs a Firebase session.
+    With the Indo Account sign in there is none, so the server does the same small write for
+    the mailbox it already owns.
+    """
+    uid = user["uid"]
+    mail_id = str((payload or {}).get("id") or "").strip()
+    patch = (payload or {}).get("patch") or {}
+    if not mail_id or not isinstance(patch, dict) or not patch:
+        raise HTTPException(status_code=400, detail="Nothing to change.")
+
+    allowed = {"read", "starred", "folder", "labels", "trashedFrom"}
+    clean = {key: value for key, value in patch.items() if key in allowed}
+    if not clean:
+        raise HTTPException(status_code=400, detail="Nothing to change.")
+    try:
+        ref = fs_db.collection("users").document(uid).collection("emails").document(mail_id)
+        ref.update(clean)
+    except Exception as error:
+        print(f"[messages] update failed uid={uid} id={mail_id}: {error}", flush=True)
+        raise HTTPException(status_code=503, detail="The mail could not be changed just now.")
+    return {"status": "updated", "id": mail_id}
+
+
 @router.post("/mcp")
 @router.post("/mcp/{token}")
 async def mcp_endpoint(request: Request, token: str = ""):
