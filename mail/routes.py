@@ -115,7 +115,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
     msg_size = len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256
 
     def store_message(owner_uid: str, folder: str, is_read: bool, recipient: str):
-        fs_db.collection("users").document(owner_uid).collection("emails").add({
+        written = fs_db.collection("users").document(owner_uid).collection("emails").add({
             "from": sender_email,
             "fromName": sender_name,
             "to": recipient,
@@ -131,6 +131,8 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
             "timestamp": firestore.SERVER_TIMESTAMP,
             "createdAt": now_iso,
         })
+        # Say where it went: the mailbox is read by the same uid, so a mismatch shows here.
+        print(f"[send] stored {folder} for {owner_uid} as {written[1].id}", flush=True)
 
     # Same rule for the sender: old Trash is emptied before the mailbox is called full.
     try:
@@ -831,6 +833,7 @@ def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(ver
         raise HTTPException(status_code=503, detail="The mailbox could not be read just now.")
 
     rows.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
+    print(f"[messages] {uid} folder={wanted} found={len(rows)}", flush=True)
     return {"folder": wanted, "total": len(rows), "messages": rows[:take]}
 
 
