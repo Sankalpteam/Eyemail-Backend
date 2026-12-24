@@ -26,7 +26,8 @@ def storage_of(plan: str) -> int:
 def grant(uid: str, stored: dict, ends: str, now: datetime) -> dict:
     """Give the personal mailbox the space it paid for, on the item the mailbox reads."""
     plan = str(stored.get("plan") or "").lower()
-    limit = storage_of(plan) or plan_storage_bytes(plan)
+    # The free gigabyte stays: what is bought is added on top of it, so Rs 99 makes 3 GB.
+    limit = FREE_STORAGE_LIMIT_BYTES + (storage_of(plan) or plan_storage_bytes(plan))
     try:
         from shared import identity
 
