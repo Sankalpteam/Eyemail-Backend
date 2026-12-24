@@ -9,8 +9,23 @@ from fastapi import APIRouter, Request, Response
 
 from shared.core import *  # noqa: F401,F403  the shared helpers and settings
 from payments import cashfree as billing
+from payments.personal import plan as personal_plan
+from payments.business import plan as business_plan
 
 router = APIRouter()
+
+PERSONAL_PLANS = set(personal_plan.PLANS)
+BUSINESS_PLANS = set(business_plan.PLANS)
+
+
+def side_of(plan: str) -> str:
+    """Which side a plan belongs to. The two sides never share a plan name."""
+    plan = str(plan or "").lower()
+    if plan in PERSONAL_PLANS:
+        return "personal"
+    if plan in BUSINESS_PLANS:
+        return "business"
+    return ""
 
 @router.get("/api/billing/status")
 def billing_status(user=Depends(verify_caller)):
@@ -31,7 +46,11 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_calle
     """Start a payment. The page gets a session, and the plan waits for the webhook."""
     uid = user["uid"]
     plan = str(payload.plan or "").lower()
-    if plan not in billing.PLAN_PRICES:
+    side = side_of(plan)
+    if not side:
+        raise HTTPException(status_code=400, detail="That plan is not on sale.")
+    unit_price = personal_plan.price_of(plan) if side == "personal" else business_plan.price_of(plan)
+    if unit_price is None:
         raise HTTPException(status_code=400, detail="That plan is not on sale.")
     # Extra space is sold by the gigabyte, so the person says how many and the amount follows.
     quantity = int(getattr(payload, "quantity", 0) or 0)
@@ -40,7 +59,7 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_calle
         if quantity < 1 or quantity > 50:
             raise HTTPException(status_code=400, detail="Say how many gigabytes, between 1 and 50.")
         months = 1
-        amount = billing.PLAN_PRICES["extra"] * quantity
+        amount = unit_price * quantity
     else:
         quantity = 1
         if term not in billing.TERMS:
@@ -48,7 +67,7 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_calle
         months = billing.TERMS[term]
         # A longer term is the monthly price for every month of it, so the total is honest
         # and nobody has to guess what a discount would have been.
-        amount = billing.PLAN_PRICES[plan] * months
+        amount = unit_price * months
     if not billing.configured():
         raise HTTPException(status_code=503, detail="Payments are not switched on yet.")
 
@@ -73,6 +92,7 @@ def billing_create_order(payload: BillingOrderRequest, user=Depends(verify_calle
     fs_db.collection("billingOrders").document(order_id).set({
         "uid": uid,
         "plan": plan,
+        "side": side,
         "term": term,
         "months": months,
         "quantity": quantity,
@@ -179,57 +199,19 @@ def _settle_order(info: dict):
 
     now = datetime.now(timezone.utc)
     months = int(stored.get("months", 1) or 1)
-    ends = (now + timedelta(days=billing.PLAN_DAYS * months)).isoformat()
-    current = read_profile(uid)
+    side = str(stored.get("side") or side_of(plan) or "personal")
 
-    if plan == "extra":
-        # Space only. The plan and the day it ends are left exactly as they were.
-        quantity = int(stored.get("quantity", 1) or 1)
-        added = quantity * 1024 * 1024 * 1024
-        if current:
-            current["extraBytes"] = int(current.get("extraBytes", 0) or 0) + added
-            current["storageLimitBytes"] = int(current.get("storageLimitBytes", 0) or 0) + added
-            write_profile(uid, current)
-        company_extra = str((current or {}).get("orgDomain") or "")
-        if company_extra:
-            _org_ref(company_extra, "storage/limitBytes").transaction(
-                lambda now_limit: int(now_limit or 0) + added
-            )
-        order_doc.update({
-            "status": "paid", "paidAt": now.isoformat(), "granted": f"{quantity} GB added",
-        })
-        return {"status": "granted", "plan": "extra", "quantity": quantity}
-    # The space and the plan live on Indo Account's app item: that is where the mailbox
-    # reads its limit from, so the grant has to land there to be real.
-    try:
-        from shared import identity
-
-        identity.update_app(uid, {
-            "plan": plan,
-            "storageLimitBytes": plan_storage_bytes(plan),
-            "planEndsAt": ends,
-        }, str((current or {}).get("accountType") or "personal").lower() or "personal")
-    except Exception as exc:
-        print(f"[billing] app item grant failed for {uid}: {exc}", flush=True)
-
-    if current:
-        current["plan"] = plan
-        current["planEndsAt"] = ends
-        if str(current.get("accountType") or "").lower() == "business":
-            write_profile(uid, current)
-        else:
-            write_profile(uid, current)
+    if side == "personal":
+        ends = personal_plan.ends_for(months, now)
+        answer = personal_plan.grant(uid, stored, ends, now)
     else:
-        rtdb.reference(f"users/{user_node(uid)}").update({"plan": plan, "planEndsAt": ends})
-    # The company's own record says which plan it is on, so the pool size follows the money.
-    company = str((current or {}).get("orgDomain") or "")
-    if company:
-        _org_ref(company, "plan").set(plan)
-        _org_ref(company, "storage/limitBytes").set(plan_storage_bytes(plan))
+        ends = business_plan.ends_for(months, now)
+        answer = business_plan.grant(uid, stored, ends, now)
+
     order_doc.update({
         "status": "paid",
         "paidAt": now.isoformat(),
-        "reference": info["reference"],
+        "reference": info.get("reference", ""),
     })
     rtdb.reference(f"users/{user_node(uid)}/billing/last").set({
         "plan": plan,
@@ -237,5 +219,4 @@ def _settle_order(info: dict):
         "at": now.isoformat(),
         "orderId": order_id,
     })
-    return {"status": "granted", "plan": plan}
-
+    return answer
