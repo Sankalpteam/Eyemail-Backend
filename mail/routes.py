@@ -1025,9 +1025,9 @@ async def mcp_probe(token: str, request: Request):
 def mcp_link(user=Depends(verify_caller)):
     """The one address this person gives to apps, and who has used it."""
     uid = user["uid"]
-    stored = own_ref(uid, "mcp/link").get() or {}
-    apps = own_ref(uid, "mcp/apps").get() or {}
-    blocked = own_ref(uid, "mcp/blocked").get() or {}
+    stored = mcp_get(uid, "link", {}) or {}
+    apps = mcp_get(uid, "apps", {}) or {}
+    blocked = mcp_get(uid, "blocked", {}) or {}
 
     listed = []
     if isinstance(apps, dict):
@@ -1060,21 +1060,17 @@ def mcp_make_link(user=Depends(verify_caller)):
     is cut off at once, because the old address stops existing.
     """
     uid = user["uid"]
-    node = f"users/{user_node(uid)}/mcp"
-    old = rtdb.reference(f"{node}/link").get() or {}
+    old = mcp_get(uid, "link", {}) or {}
     if old.get("value"):
-        try:
-            rtdb.reference(f"mcp_tokens/{token_key(old['value'])}").delete()
-        except Exception:
-            pass
+        mcp_token_remove(old["value"])
 
     token = new_token()
     now_iso = datetime.now(timezone.utc).isoformat()
-    rtdb.reference(f"mcp_tokens/{token_key(token)}").set({"uid": uid})
-    rtdb.reference(f"{node}/link").set({"value": token, "createdAt": now_iso})
+    mcp_token_put(token, uid)
+    mcp_set(uid, "link", {"value": token, "createdAt": now_iso})
     # A new address means a clean list: the old apps can no longer reach anything.
-    rtdb.reference(f"{node}/apps").delete()
-    rtdb.reference(f"{node}/blocked").delete()
+    mcp_clear(uid, "apps")
+    mcp_clear(uid, "blocked")
     purged = _mcp_oauth_purge(uid)
     return {
         "address": f"{CONNECTOR_BASE_URL}/mcp/{token}",
@@ -1093,21 +1089,23 @@ def mcp_block_app(app_key: str, user=Depends(verify_caller)):
     address is the wall.
     """
     uid = user["uid"]
-    node = f"users/{user_node(uid)}/mcp"
-    apps = rtdb.reference(f"{node}/apps").get() or {}
+    apps = mcp_get(uid, "apps", {}) or {}
     app = apps.get(app_key) if isinstance(apps, dict) else None
     if not isinstance(app, dict):
         raise HTTPException(status_code=404, detail="That app has not used this address.")
     client_id = str(app.get("clientId") or "")
-    rtdb.reference(f"{node}/apps/{app_key}").delete()
+    apps.pop(app_key, None)
+    mcp_set(uid, "apps", apps)
     if client_id:
         _mcp_oauth_purge(uid, client_id)
     # The app still works, because a name is not a permission. The note only stops the name
     # from coming back into the list, which is what Revoke is for.
-    rtdb.reference(f"{node}/blocked/{app_key}").set({
+    blocked = mcp_get(uid, "blocked", {}) or {}
+    blocked[app_key] = {
         "name": app.get("name", ""),
         "revokedAt": datetime.now(timezone.utc).isoformat(),
-    })
+    }
+    mcp_set(uid, "blocked", blocked)
     return {"status": "revoked", "name": app.get("name", "")}
 
 
@@ -1115,16 +1113,18 @@ def mcp_block_app(app_key: str, user=Depends(verify_caller)):
 def mcp_allow_app(app_key: str, user=Depends(verify_caller)):
     """Let that app in again, for when it was blocked by mistake."""
     uid = user["uid"]
-    node = f"users/{user_node(uid)}/mcp"
-    blocked = rtdb.reference(f"{node}/blocked/{app_key}").get() or {}
-    rtdb.reference(f"{node}/blocked/{app_key}").delete()
+    blocked = mcp_get(uid, "blocked", {}) or {}
+    entry = blocked.pop(app_key, None)
+    mcp_set(uid, "blocked", blocked)
     # Back in the list as blocked-free, with the name it had, so the person sees what they allowed.
-    if isinstance(blocked, dict) and blocked.get("name"):
-        rtdb.reference(f"{node}/apps/{app_key}").update({
-            "name": blocked.get("name"),
+    if isinstance(entry, dict) and entry.get("name"):
+        apps = mcp_get(uid, "apps", {}) or {}
+        apps[app_key] = {
+            "name": entry.get("name"),
             "firstSeen": datetime.now(timezone.utc).isoformat(),
             "lastUsedAt": "",
             "uses": 0,
-        })
+        }
+        mcp_set(uid, "apps", apps)
     return {"status": "allowed"}
 

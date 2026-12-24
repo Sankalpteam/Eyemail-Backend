@@ -1780,10 +1780,7 @@ def _mcp_remember(uid: str, info: dict):
 def _mcp_uid_for(token: str):
     if not token or not token.startswith("eym_"):
         return None
-    entry = rtdb.reference(f"mcp_tokens/{token_key(token)}").get()
-    if not isinstance(entry, dict):
-        return None
-    return str(entry.get("uid") or "") or None
+    return mcp_token_uid(token)
 
 def _mcp_note_app(uid: str, client_name: str):
     """Remember which app used the address, by the name it gives.
@@ -1795,21 +1792,22 @@ def _mcp_note_app(uid: str, client_name: str):
     if not name or name.lower() in ("mcp", "unknown", "unknown app", "test"):
         return ""
     key = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or ""
-    node = f"users/{user_node(uid)}/mcp"
     try:
         # A name is never a reason to refuse a connection, but a revoked one is not written
         # back into the list, or Revoke would undo itself on the app's next call.
-        if rtdb.reference(f"{node}/blocked/{key}").get():
+        blocked = mcp_get(uid, "blocked", {}) or {}
+        if key in blocked:
             return key
-        app_ref = rtdb.reference(f"{node}/apps/{key}")
-        current = app_ref.get() or {}
+        apps = mcp_get(uid, "apps", {}) or {}
+        current = apps.get(key) or {}
         now_iso = datetime.now(timezone.utc).isoformat()
-        app_ref.update({
+        apps[key] = {
             "name": name,
             "firstSeen": current.get("firstSeen") or now_iso,
             "lastUsedAt": now_iso,
             "uses": int(current.get("uses", 0) or 0) + 1,
-        })
+        }
+        mcp_set(uid, "apps", apps)
     except Exception as exc:
         print(f"[mcp] could not note the app: {exc}", flush=True)
     return key
@@ -1986,5 +1984,51 @@ def session_access(sid: str):
         else:
             print(f"[session] refresh refused for {address}: {answer}", flush=True)
     return address, access
+
+# ---------- the connector's own records ----------
+# These used to live in Realtime Database. It is gone, so they live in Firestore beside the
+# mailbox they belong to: one document for the address, one for the apps, one for the stops.
+
+def mcp_doc(uid: str, name: str):
+    return fs_db.collection("users").document(uid).collection("mcp").document(name)
+
+
+def mcp_get(uid: str, name: str, default=None):
+    try:
+        found = mcp_doc(uid, name).get()
+    except Exception as error:
+        print(f"[mcp] read {name} failed for {uid}: {error}", flush=True)
+        return default
+    return (found.to_dict() or {}) if found.exists else default
+
+
+def mcp_set(uid: str, name: str, data: dict):
+    mcp_doc(uid, name).set(data)
+
+
+def mcp_clear(uid: str, name: str):
+    mcp_doc(uid, name).delete()
+
+
+def mcp_token_put(token: str, uid: str):
+    fs_db.collection("mcpTokens").document(token_key(token)).set({"uid": uid})
+
+
+def mcp_token_uid(token: str):
+    try:
+        found = fs_db.collection("mcpTokens").document(token_key(token)).get()
+    except Exception as error:
+        print(f"[mcp] token read failed: {error}", flush=True)
+        return None
+    if not found.exists:
+        return None
+    return str((found.to_dict() or {}).get("uid") or "") or None
+
+
+def mcp_token_remove(token: str):
+    try:
+        fs_db.collection("mcpTokens").document(token_key(token)).delete()
+    except Exception:
+        pass
 
 __all__ = [name for name in dir() if not name.startswith("__")]
