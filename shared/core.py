@@ -1824,7 +1824,7 @@ def _mcp_take_call(uid: str) -> bool:
     and it is a number the person can be told, not a silent stop.
     """
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    ref = rtdb.reference(f"users/{user_node(uid)}/mcp/usage/{today}")
+    ref = fs_db.collection("limits").document(rtdb_safe_key(f"mcp:{uid}:{today}"))
 
     class _Over(Exception):
         pass
@@ -1836,7 +1836,7 @@ def _mcp_take_call(uid: str) -> bool:
         return {"calls": used + 1}
 
     try:
-        ref.transaction(bump)
+        _counter_bump(ref, bump)
         return True
     except _Over:
         return False
@@ -1847,7 +1847,7 @@ def _mcp_take_call(uid: str) -> bool:
 def _mcp_remember(uid: str, info: dict):
     """Keep the last call, so "it still fails" can be answered with facts."""
     try:
-        rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").set(info)
+        mcp_set(uid, "lastCall", info)
     except Exception:
         pass
 
