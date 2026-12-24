@@ -13,6 +13,7 @@ from shared.core import ALLOWED_ORIGINS
 from personal.routes import router as personal_router
 from business.routes import router as business_router
 from mail.routes import router as mail_router
+from payments.routes import router as payments_router
 
 app = FastAPI(title="Eyemail Dual-DB Backend API", version="4.0.0")
 
@@ -57,3 +58,4 @@ async def mcp_preflight(token: str):
 app.include_router(personal_router)
 app.include_router(business_router)
 app.include_router(mail_router)
+app.include_router(payments_router)
