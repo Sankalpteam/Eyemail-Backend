@@ -1,11 +1,51 @@
 """The routes of one side. Shared helpers come from core; nothing here is imported by
 the other side, so a change on one side cannot break the other."""
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, File, Request, UploadFile
 
 from shared.core import *  # noqa: F401,F403  the shared helpers and settings
 
 router = APIRouter()
+
+@router.post("/api/attachments")
+async def upload_attachment(file: UploadFile = File(...), user=Depends(verify_caller)):
+    """One file for one mail. It goes to R2; the mail keeps its key, name and size."""
+    if not r2_on():
+        raise HTTPException(status_code=503, detail="Attachments are not switched on yet.")
+    uid = user["uid"]
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="That file is empty.")
+    if len(data) > ATTACHMENT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="That file is larger than 25 MB.")
+
+    name = (file.filename or "file").strip()[:120]
+    kind = (file.content_type or "application/octet-stream")[:80]
+    key = f"{uid}/{secrets.token_urlsafe(16)}/{name}"
+    try:
+        r2_put(key, data, kind)
+    except Exception as error:
+        print(f"[attach] upload failed for {uid}: {error}", flush=True)
+        raise HTTPException(status_code=503, detail="The file could not be stored just now.")
+    return {"key": key, "name": name, "size": len(data), "type": kind}
+
+
+@router.get("/api/attachments/{key:path}")
+def download_attachment(key: str, user=Depends(verify_caller)):
+    """The file, for its owner only. The key starts with the account id, so nobody else's
+    key can be asked for."""
+    uid = user["uid"]
+    if not key.startswith(f"{uid}/"):
+        raise HTTPException(status_code=404, detail="That file is not on this account.")
+    try:
+        data, kind = r2_get(key)
+    except Exception as error:
+        print(f"[attach] download failed {key}: {error}", flush=True)
+        raise HTTPException(status_code=404, detail="That file is not there any more.")
+    name = key.rsplit("/", 1)[-1]
+    return Response(content=data, media_type=kind,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
 
 @router.post("/api/send-email")
 def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
@@ -110,11 +150,29 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
                 detail=f"'{addr}' is not a complete address. Check the part after the @.",
             )
 
+    # Attachments: only keys this account uploaded, and never more than the cap allows.
+    files = []
+    for item in (payload.attachments or [])[:ATTACHMENT_MAX_PER_MAIL]:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key.startswith(f"{uid}/"):
+            raise HTTPException(status_code=400, detail="That attachment is not on this account.")
+        files.append({
+            "key": key,
+            "name": str(item.get("name") or "file")[:120],
+            "size": int(item.get("size") or 0),
+            "type": str(item.get("type") or "application/octet-stream")[:80],
+        })
+    files_size = sum(f["size"] for f in files)
+    if files_size > ATTACHMENT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="The files together are larger than 25 MB.")
+
     now_iso = datetime.now(timezone.utc).isoformat()
     snippet = re.sub(r"\s+", " ", body)[:120]
-    msg_size = len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256
+    msg_size = len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256 + files_size
 
-    def store_message(owner_uid: str, folder: str, is_read: bool, recipient: str):
+    def store_message(owner_uid: str, folder: str, is_read: bool, recipient: str, files_for=None):
         written = fs_db.collection("users").document(owner_uid).collection("emails").add({
             "from": sender_email,
             "fromName": sender_name,
@@ -130,6 +188,8 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
             "starred": False,
             "timestamp": firestore.SERVER_TIMESTAMP,
             "createdAt": now_iso,
+            # Kept beside the mail, so the reader can show them and a delete can free them.
+            "attachments": files if files_for is None else files_for,
         })
         # Say where it went: the mailbox is read by the same uid, so a mismatch shows here.
         print(f"[send] stored {folder} for {owner_uid} as {written[1].id}", flush=True)
@@ -175,7 +235,22 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
                     detail=f"The mailbox {addr} is full, so the mail was not delivered.",
                 )
 
-            store_message(target_uid, "inbox", False, addr)
+            # The recipient gets their own copy of each file, under their own prefix: a
+            # key belongs to the account that uploaded it, and they must be able to open
+            # what was sent to them after the sender deletes theirs.
+            target_files = []
+            for item in files:
+                copy = dict(item)
+                try:
+                    data_bytes, kind = r2_get(item["key"])
+                    copied = f"{target_uid}/{item['key'].split('/', 1)[-1]}"
+                    r2_put(copied, data_bytes, kind)
+                    copy["key"] = copied
+                except Exception as exc:
+                    print(f"[attach] copy to {addr} failed: {exc}", flush=True)
+                target_files.append(copy)
+
+            store_message(target_uid, "inbox", False, addr, files_for=target_files)
             storage_add(target_uid, msg_size)
             # An Eyemail to Eyemail mail to a company address counts in the pool too.
             _pool = str((target_profile or {}).get("orgDomain") or "")
@@ -222,7 +297,7 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
 
     body = _clean_outgoing(body)
     try:
-        send_via_brevo(sender_name, sender_email, to_email, subject, body, cc=cc_list, bcc=bcc_list)
+        send_via_brevo(sender_name, sender_email, to_email, subject, body, cc=cc_list, bcc=bcc_list, attachments=files)
     except HTTPException:
         raise
     except Exception as exc:
@@ -243,6 +318,24 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
     return {"status": "sent", "delivery": "brevo", "to": to_email,
             "cc": cc_list,
             "ccText": ", ".join(cc_list), "bcc": bcc_list}
+
+
+def _files_of(data: dict) -> list:
+    """The attachments a mail carries, as a list of {key, name, size}."""
+    raw = (data or {}).get("attachments")
+    return [f for f in raw if isinstance(f, dict)] if isinstance(raw, list) else []
+
+
+def _drop_files(data: dict):
+    """Remove a deleted mail's files from R2. A file that is gone already is not an error."""
+    for item in _files_of(data):
+        key = str(item.get("key") or "")
+        if key:
+            r2_delete(key)
+
+
+def _files_bytes(data: dict) -> int:
+    return sum(int(f.get("size") or 0) for f in _files_of(data))
 
 
 @router.post("/api/messages/delete")
@@ -267,6 +360,8 @@ def delete_messages(payload: DeleteMessagesRequest, user=Depends(verify_caller))
         data = snapshot.to_dict() or {}
         freed += len((data.get("body") or "").encode("utf-8"))
         freed += len((data.get("subject") or "").encode("utf-8")) + 256
+        freed += _files_bytes(data)
+        _drop_files(data)
         ref.delete()
         deleted += 1
 
@@ -292,6 +387,8 @@ def empty_trash(user=Depends(verify_caller)):
     for doc in docs:
         data = doc.to_dict() or {}
         freed += len((data.get("body") or "").encode()) + len((data.get("subject") or "").encode()) + 256
+        freed += _files_bytes(data)
+        _drop_files(data)
         try:
             doc.reference.delete()
             deleted += 1

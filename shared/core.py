@@ -178,6 +178,9 @@ class SendEmailRequest(BaseModel):
     # Optional. When given it must be an address this account owns, or the mail leaves
     # as the main address instead. Never trusted as typed.
     fromAddress: str = ""
+    # Files already uploaded: [{key, name, size, type}]. The key is checked against the
+    # sender's own prefix before anything is attached.
+    attachments: List[dict] = Field(default_factory=list)
 
 class DeleteMessagesRequest(BaseModel):
     ids: List[str]
@@ -597,14 +600,16 @@ def resolve_uid(value) -> str:
     return ""
 
 def send_via_brevo(sender_name: str, sender_email: str, to_email: str, subject: str, body: str,
-                   cc: List[str] | None = None, bcc: List[str] | None = None):
+                   cc: List[str] | None = None, bcc: List[str] | None = None,
+                   attachments: List[dict] | None = None):
     """The one door every mail goes through.
 
     Amazon carries it when the keys are on the server, Brevo until then. Callers never
     choose, so the switch is a setting and not a code change.
     """
     if ses.provider() == "ses":
-        return ses.send(sender_name, sender_email, to_email, subject, body, cc, bcc)
+        return ses.send(sender_name, sender_email, to_email, subject, body, cc, bcc,
+                         attachments=attachments)
     if not BREVO_API_KEY:
         raise HTTPException(status_code=500, detail="BREVO_API_KEY is not configured on server.")
     brevo_payload = {
@@ -817,6 +822,13 @@ def purge_old_trash(uid: str, days: int = 30, max_docs: int = 25) -> int:
                 # The space comes back too, or a mailbox fills up with mail that no longer
                 # exists and nothing can free it.
                 freed += len((data.get("body") or "").encode()) + len((data.get("subject") or "").encode()) + 256
+                # A purged mail's files go too, and their size comes back with the rest.
+                for item in (data.get("attachments") or []):
+                    if isinstance(item, dict):
+                        freed += int(item.get("size") or 0)
+                        key = str(item.get("key") or "")
+                        if key:
+                            r2_delete(key)
                 doc.reference.delete()
                 removed += 1
                 if removed >= max_docs:
@@ -825,6 +837,11 @@ def purge_old_trash(uid: str, days: int = 30, max_docs: int = 25) -> int:
         print(f"[trash] purge skipped for {uid}: {error}", flush=True)
 
     if freed:
+        try:
+            # The counter lives on the app item now, so the purge gives the space back there.
+            storage_add(uid, -freed)
+        except Exception as error:
+            print(f"[trash] could not return the space for {uid}: {error}", flush=True)
         try:
             user_ref = rtdb.reference(f"users/{user_node(uid)}")
             current = int((user_ref.get() or {}).get("storageUsedBytes", 0))
@@ -2117,5 +2134,51 @@ def mcp_token_remove(token: str):
         fs_db.collection("mcpTokens").document(token_key(token)).delete()
     except Exception:
         pass
+
+# ---------- attachments, kept in Cloudflare R2 ----------
+# The mail itself stays in Firestore. A file too big to sit inside a mail document goes to
+# R2, and the mail keeps only its key, name and size, so the space it takes is countable.
+
+R2_ACCOUNT_ID = os.environ.get("R2_ACCOUNT_ID", "").strip()
+R2_BUCKET = os.environ.get("R2_BUCKET", "").strip()
+R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+
+ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024      # one mail's files together
+ATTACHMENT_MAX_PER_MAIL = 10
+
+
+def r2_on() -> bool:
+    return bool(R2_ACCOUNT_ID and R2_BUCKET and R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY)
+
+
+def r2_client():
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client(
+        "s3",
+        endpoint_url=f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
+        aws_access_key_id=R2_ACCESS_KEY_ID,
+        aws_secret_access_key=R2_SECRET_ACCESS_KEY,
+        region_name="auto",
+        config=Config(signature_version="s3v4"),
+    )
+
+
+def r2_put(key: str, data: bytes, content_type: str = "application/octet-stream"):
+    r2_client().put_object(Bucket=R2_BUCKET, Key=key, Body=data, ContentType=content_type)
+
+
+def r2_get(key: str):
+    answer = r2_client().get_object(Bucket=R2_BUCKET, Key=key)
+    return answer["Body"].read(), answer.get("ContentType") or "application/octet-stream"
+
+
+def r2_delete(key: str):
+    try:
+        r2_client().delete_object(Bucket=R2_BUCKET, Key=key)
+    except Exception as error:
+        print(f"[r2] delete failed {key}: {error}", flush=True)
 
 __all__ = [name for name in dir() if not name.startswith("__")]

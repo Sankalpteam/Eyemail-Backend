@@ -105,6 +105,7 @@ def send(
     bcc: list[str] | None = None,
     in_reply_to: str = "",
     references: str = "",
+    attachments: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Send one mail through Amazon, in the same shape the old road returned."""
     from email.message import EmailMessage
@@ -125,6 +126,23 @@ def send(
     if references:
         message["References"] = references
     message.set_content(body or "")
+
+    # The files sit in R2; the mail carries a copy of them, so the person who receives it
+    # has them even though they cannot reach our storage.
+    for item in (attachments or []):
+        try:
+            from shared.core import r2_get
+
+            data, kind = r2_get(str(item.get("key") or ""))
+            maintype, _, subtype = (kind or "application/octet-stream").partition("/")
+            message.add_attachment(
+                data,
+                maintype=maintype or "application",
+                subtype=subtype or "octet-stream",
+                filename=str(item.get("name") or "file"),
+            )
+        except Exception as exc:
+            print(f"[ses] attachment skipped {item.get('name')}: {exc}", flush=True)
 
     recipients = [to_email] + list(cc or []) + list(bcc or [])
     _client("sesv2").send_email(
