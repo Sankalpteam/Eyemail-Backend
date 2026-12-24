@@ -1655,7 +1655,7 @@ def _draft_bytes(uid: str, page: int = 200) -> int:
     return total
 
 def _mcp_storage(uid: str):
-    profile = read_profile(uid)
+    profile = mailbox_profile(uid, "personal")
     used, limit, full = storage_state(profile)
     used += _draft_bytes(uid)
     return used, limit, used >= limit
@@ -1682,9 +1682,13 @@ def _mcp_send_now(uid: str, to: str, subject: str, body: str):
     Answers (True, "") when it left, and (False, reason) when it did not, so the app can
     tell the person what went wrong instead of guessing.
     """
-    profile = read_profile(uid)
+    # The address comes from Indo Account: the local record is empty since Realtime
+    # Database went, and an empty sender is what made SES answer "Invalid email address".
+    profile = mailbox_profile(uid, "personal")
     sender_email = str(profile.get("email", "")).lower()
-    sender_name = profile.get("name", sender_email.split("@")[0])
+    sender_name = profile.get("name") or sender_email.split("@")[0]
+    if not sender_email:
+        return False, "This account has no sending address on record."
     used, limit, full = storage_state(profile)
     if full:
         return False, "The mailbox is full, so the mail was not sent. Free some space first."
@@ -1713,8 +1717,8 @@ def _mcp_send_now(uid: str, to: str, subject: str, body: str):
     return True, ""
 
 def _mcp_draft(uid: str, to: str, subject: str, body: str):
-    """Keep the mail as a draft, and put it in the queue that waits for a person."""
-    profile = read_profile(uid)
+    """Keep the mail as a draft, so a failed send never loses the words."""
+    profile = mailbox_profile(uid, "personal")
     now_iso = datetime.now(timezone.utc).isoformat()
     ref = fs_db.collection("users").document(uid).collection("emails").add({
         "from": profile.get("email", ""),
@@ -1745,7 +1749,9 @@ mcp_deps.user_node = user_node
 mcp_deps.storage_state = storage_state
 
 def _mcp_profile(uid: str):
-    profile = read_profile(uid)
+    # Indo Account answers for the name, the address and the plan: the local record is
+    # empty since Realtime Database went, which is why this used to say 0.0 B.
+    profile = mailbox_profile(uid, "personal")
     used, limit, _full = storage_state(profile)
     return {
         "name": profile.get("name", ""),
