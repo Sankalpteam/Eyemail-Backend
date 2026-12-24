@@ -869,6 +869,47 @@ def update_message(payload: dict, user=Depends(verify_caller)):
     return {"status": "updated", "id": mail_id}
 
 
+class DraftRequest(BaseModel):
+    """A draft as the composer holds it."""
+
+    to: str = ""
+    subject: str = ""
+    body: str = ""
+    cc: List[str] = Field(default_factory=list)
+
+
+@router.post("/api/messages/draft")
+def save_draft(payload: DraftRequest, user=Depends(verify_caller)):
+    """Keep a draft in the drafts folder.
+
+    The app wrote drafts straight to Firestore, which needs a Firebase session. With the
+    Indo Account sign in there is none, so the server writes the same document.
+    """
+    uid = user["uid"]
+    profile = mailbox_profile(uid, str(user.get("kind") or "personal"))
+    address = str(profile.get("email") or "").lower()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    doc = {
+        "from": address,
+        "fromName": str(profile.get("name") or "Me"),
+        "to": payload.to.strip().lower(),
+        "cc": ", ".join(x.strip().lower() for x in (payload.cc or []) if x.strip()),
+        "subject": payload.subject,
+        "body": payload.body,
+        "snippet": re.sub(r"\s+", " ", payload.body)[:120],
+        "folder": "drafts",
+        "read": True,
+        "starred": False,
+        "createdAt": now_iso,
+    }
+    try:
+        added = fs_db.collection("users").document(uid).collection("emails").add(doc)
+    except Exception as error:
+        print(f"[messages] draft failed uid={uid}: {error}", flush=True)
+        raise HTTPException(status_code=503, detail="The draft could not be saved just now.")
+    return {"status": "saved", "id": added.id}
+
+
 @router.post("/mcp")
 @router.post("/mcp/{token}")
 async def mcp_endpoint(request: Request, token: str = ""):
