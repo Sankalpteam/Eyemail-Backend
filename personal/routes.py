@@ -638,11 +638,11 @@ def sign_out_all(user=Depends(verify_caller)):
         raise HTTPException(status_code=500, detail="Could not end the other sessions.")
 
     # The phones must stop buzzing too, or "signed out everywhere" is only half true.
-    for path in (push_path(uid, "fcm"), push_path(uid, "web")):
-        try:
-            rtdb.reference(path).delete()
-        except Exception:
-            pass
+    try:
+        held = push_load(uid)
+        push_save(uid, {"web": {}, "fcm": {}, "last": held.get("last") or {}})
+    except Exception:
+        pass
 
     return {"status": "signed_out_all"}
 
@@ -683,11 +683,10 @@ def delete_account(user=Depends(verify_caller)):
     rtdb.reference(f"users/{user_node(uid)}").delete()
     # The account exists now, so nothing about the signup is needed any more.
     rtdb.reference(f"pending/{user_node(uid)}").delete()
-    for path in (push_path(uid, "fcm"), push_path(uid, "web"), push_path(uid, "last")):
-        try:
-            rtdb.reference(path).delete()
-        except Exception:
-            pass
+    try:
+        push_save(uid, {"web": {}, "fcm": {}, "last": {}})
+    except Exception:
+        pass
 
     return {
         "status": "deleted",
@@ -990,15 +989,18 @@ def fcm_subscribe(payload: FcmTokenRequest, user=Depends(verify_caller)):
     if not token:
         raise HTTPException(status_code=400, detail="No token was sent.")
     key = hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
-    rtdb.reference(push_path(user["uid"], f"fcm/{key}")).set(token)
+    held = push_load(user["uid"])
+    held["fcm"][key] = token
+    push_save(user["uid"], held)
     return {"status": "subscribed"}
 
 
 @router.get("/api/push/last-status")
 def push_last_status(user=Depends(verify_caller)):
     """What happened the last time real mail arrived, for this account."""
-    record = rtdb.reference(push_path(user["uid"], "last")).get() or {}
-    phones = rtdb.reference(push_path(user["uid"], "fcm")).get() or {}
+    held = push_load(user["uid"])
+    record = held["last"]
+    phones = held["fcm"]
     if not isinstance(record, dict):
         record = {}
     return {
@@ -1015,7 +1017,7 @@ def fcm_test(user=Depends(verify_caller)):
     """Send one notification to the caller's own phones, and say exactly what happened."""
     if messaging is None:
         return {"tokens": 0, "sent": 0, "error": "This server has no messaging library."}
-    tokens = rtdb.reference(push_path(user["uid"], "fcm")).get() or {}
+    tokens = push_load(user["uid"])["fcm"]
     if not isinstance(tokens, dict) or not tokens:
         return {"tokens": 0, "sent": 0, "error": "No phone registered for this account."}
 
@@ -1057,7 +1059,9 @@ def fcm_test(user=Depends(verify_caller)):
 @router.post("/api/push/fcm-unsubscribe")
 def fcm_unsubscribe(payload: FcmTokenRequest, user=Depends(verify_caller)):
     key = hashlib.sha256(payload.token.strip().encode("utf-8")).hexdigest()[:24]
-    rtdb.reference(push_path(user["uid"], f"fcm/{key}")).delete()
+    held = push_load(user["uid"])
+    held["fcm"].pop(key, None)
+    push_save(user["uid"], held)
     return {"status": "unsubscribed"}
 
 
@@ -1076,16 +1080,18 @@ def push_subscribe(payload: PushSubscriptionRequest, user=Depends(verify_caller)
     if not payload.endpoint.startswith("https://"):
         raise HTTPException(status_code=400, detail="That subscription does not look right.")
     key = hashlib.sha256(payload.endpoint.encode("utf-8")).hexdigest()[:24]
-    rtdb.reference(push_path(user["uid"], f"web/{key}")).set(
-        {"endpoint": payload.endpoint, "p256dh": payload.p256dh, "auth": payload.auth}
-    )
+    held = push_load(user["uid"])
+    held["web"][key] = {"endpoint": payload.endpoint, "p256dh": payload.p256dh, "auth": payload.auth}
+    push_save(user["uid"], held)
     return {"status": "subscribed"}
 
 
 @router.post("/api/push/unsubscribe")
 def push_unsubscribe(payload: PushSubscriptionRequest, user=Depends(verify_caller)):
     key = hashlib.sha256(payload.endpoint.encode("utf-8")).hexdigest()[:24]
-    rtdb.reference(push_path(user["uid"], f"web/{key}")).delete()
+    held = push_load(user["uid"])
+    held["web"].pop(key, None)
+    push_save(user["uid"], held)
     return {"status": "unsubscribed"}
 
 

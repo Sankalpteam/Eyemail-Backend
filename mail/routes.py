@@ -646,12 +646,14 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
             pass
         # Remember what happened for this mail, so "why no notification" has an answer.
         try:
-            rtdb.reference(push_path(target_uid, "last")).set({
+            held = push_load(target_uid)
+            held["last"] = {
                 "at": now_iso,
                 "subject": subject or "(no subject)",
                 "fcmSent": fcm_sent,
                 "fcmError": fcm_error,
-            })
+            }
+            push_save(target_uid, held)
         except Exception:
             pass
 

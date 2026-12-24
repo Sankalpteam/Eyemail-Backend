@@ -639,6 +639,19 @@ class RateLimited(Exception):
         self.retry_after_seconds = max(1, int(retry_after_seconds))
         super().__init__("rate limited")
 
+def _counter_bump(ref, bump):
+    """Read, change and write one counter document without losing a concurrent hit."""
+    transaction = fs_db.transaction()
+
+    @firestore.transactional
+    def run(tr):
+        snapshot = ref.get(transaction=tr)
+        current = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        tr.set(ref, bump(current))
+
+    run(transaction)
+
+
 def take_slot(path: str, max_count: int, window_seconds: int) -> None:
     """Count one request in the current window, atomically, or refuse it.
 
@@ -648,7 +661,7 @@ def take_slot(path: str, max_count: int, window_seconds: int) -> None:
     """
     now = int(time.time())
     window_start = now - (now % window_seconds)
-    ref = rtdb.reference(path)
+    ref = fs_db.collection("limits").document(rtdb_safe_key(path))
 
     def bump(current):
         current = current or {}
@@ -660,7 +673,7 @@ def take_slot(path: str, max_count: int, window_seconds: int) -> None:
         return {"windowStart": window_start, "count": count + 1}
 
     try:
-        ref.transaction(bump)
+        _counter_bump(ref, bump)
     except RateLimited as limited:
         raise HTTPException(
             status_code=429,
@@ -673,7 +686,7 @@ def take_slot(path: str, max_count: int, window_seconds: int) -> None:
 
 def count_daily(path: str, daily_limit: int, dry_run: bool = False) -> int:
     """Check the day's counter, or add one to it. dry_run asks without counting."""
-    ref = rtdb.reference(path)
+    ref = fs_db.collection("limits").document(rtdb_safe_key(path))
 
     def bump(current):
         current = current or {}
@@ -683,7 +696,7 @@ def count_daily(path: str, daily_limit: int, dry_run: bool = False) -> int:
         return {"externalSent": used + (0 if dry_run else 1)}
 
     try:
-        ref.transaction(bump)
+        _counter_bump(ref, bump)
     except RateLimited:
         raise HTTPException(
             status_code=429,
@@ -1115,7 +1128,7 @@ def _address_index_set(address: str, uid: str, kind: str = "mailbox", domain: st
     address = (address or "").strip().lower()
     if "@" not in address:
         return
-    rtdb.reference(f"addresses/{_safe_address(address)}").set({
+    fs_db.collection("addresses").document(_safe_address(address)).set({
         "address": address,
         "uid": uid,
         "kind": kind,
@@ -1125,10 +1138,15 @@ def _address_index_set(address: str, uid: str, kind: str = "mailbox", domain: st
 
 def _address_index_get(address: str):
     """The account an address belongs to, or None. This is what receiving reads."""
-    entry = rtdb.reference(f"addresses/{_safe_address(address)}").get()
-    if isinstance(entry, dict) and entry.get("uid"):
-        return str(entry["uid"])
-    return None
+    try:
+        found = fs_db.collection("addresses").document(_safe_address(address)).get()
+    except Exception as error:
+        print(f"[addresses] read failed for {address}: {error}", flush=True)
+        return None
+    if not found.exists:
+        return None
+    entry = found.to_dict() or {}
+    return str(entry.get("uid") or "") or None
 
 def _address_index_release(uid: str) -> int:
     """Give every address of this account back, so the names can be used again."""
@@ -1139,7 +1157,7 @@ def _address_index_release(uid: str) -> int:
             for _key, item in list(mine.items()):
                 address = str((item or {}).get("address") or "")
                 if address and _address_index_get(address) == uid:
-                    rtdb.reference(f"addresses/{_safe_address(address)}").delete()
+                    fs_db.collection("addresses").document(_safe_address(address)).delete()
                     released += 1
     except Exception as error:
         print(f"[addresses] release failed uid={uid} {error}", flush=True)
@@ -1175,6 +1193,33 @@ def push_enabled() -> bool:
 def _push_key(uid: str) -> str:
     return hashlib.sha256(uid.encode("utf-8")).hexdigest()[:32]
 
+def push_doc(uid: str):
+    return fs_db.collection("push").document(_push_key(uid))
+
+
+def push_load(uid: str) -> dict:
+    """Every device this account told us about: web subscriptions, phone tokens, the last one."""
+    try:
+        found = push_doc(uid).get()
+    except Exception as error:
+        print(f"[push] read failed for {uid}: {error}", flush=True)
+        return {"web": {}, "fcm": {}, "last": {}}
+    data = (found.to_dict() or {}) if found.exists else {}
+    return {
+        "web": data.get("web") or {},
+        "fcm": data.get("fcm") or {},
+        "last": data.get("last") or {},
+    }
+
+
+def push_save(uid: str, data: dict):
+    push_doc(uid).set({
+        "web": data.get("web") or {},
+        "fcm": data.get("fcm") or {},
+        "last": data.get("last") or {},
+    })
+
+
 def send_web_push(uid: str, title: str, body: str, url: str = "/app.html") -> int:
     """One notification to every browser this account subscribed. Returns how many went."""
     if not push_enabled():
@@ -1185,7 +1230,7 @@ def send_web_push(uid: str, title: str, body: str, url: str = "/app.html") -> in
         return 0
 
     node = user_node(uid)
-    stored = rtdb.reference(push_path(uid, "web")).get() or {}
+    stored = push_load(uid)["web"]
     if not isinstance(stored, dict) or not stored:
         return 0
 
@@ -1220,7 +1265,9 @@ def send_web_push(uid: str, title: str, body: str, url: str = "/app.html") -> in
             status = getattr(getattr(exc, "response", None), "status_code", None)
             if status in (404, 410):
                 try:
-                    rtdb.reference(push_path(uid, f"web/{key}")).delete()
+                    held = push_load(uid)
+                    held["web"].pop(key, None)
+                    push_save(uid, held)
                 except Exception:
                     pass
         except Exception:
@@ -1234,7 +1281,7 @@ def send_fcm(uid: str, title: str, body: str, mail_id: str = "") -> int:
     """One notification to every phone this account registered. Returns how many went."""
     if messaging is None:
         return 0
-    tokens = rtdb.reference(push_path(uid, "fcm")).get() or {}
+    tokens = push_load(uid)["fcm"]
     if not isinstance(tokens, dict) or not tokens:
         return 0
     sent = 0
@@ -1269,7 +1316,9 @@ def send_fcm(uid: str, title: str, body: str, mail_id: str = "") -> int:
             # A token the phone threw away should not be kept forever.
             if "not registered" in text.lower() or "invalid" in text.lower():
                 try:
-                    rtdb.reference(push_path(uid, f"fcm/{key}")).delete()
+                    held = push_load(uid)
+                    held["fcm"].pop(key, None)
+                    push_save(uid, held)
                 except Exception:
                     pass
     return sent
@@ -1894,7 +1943,24 @@ def storage_figures(uid: str, kind: str = "personal") -> tuple:
 
     app = identity.app_item(uid, kind) or {}
     used = int(app.get("storageUsedBytes") or 0)
-    limit = int(app.get("storageLimitBytes") or 0) or plan_storage_bytes(app.get("plan") or "free")
+    plan = str(app.get("plan") or "free").lower()
+    limit = int(app.get("storageLimitBytes") or 0) or plan_storage_bytes(plan)
+
+    # A paid month that has run out goes back to free. The mail is never deleted; the
+    # ceiling drops to the free one, so a full mailbox can read but not send or receive.
+    ends = str(app.get("planEndsAt") or "").strip()
+    if plan != "free" and ends:
+        try:
+            ended = datetime.fromisoformat(ends.replace("Z", "+00:00"))
+            if ended < datetime.now(timezone.utc):
+                plan = "free"
+                limit = plan_storage_bytes("free")
+                try:
+                    identity.update_app(uid, {"plan": "free", "storageLimitBytes": limit}, kind)
+                except Exception as exc:
+                    print(f"[plan] could not drop {uid} back to free: {exc}", flush=True)
+        except ValueError:
+            pass
     return used, limit
 
 
