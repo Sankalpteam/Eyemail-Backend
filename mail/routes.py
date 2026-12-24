@@ -526,7 +526,9 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         raise HTTPException(status_code=400, detail="Invalid recipient domain")
 
     target_username = rtdb_safe_key(to_email.split("@")[0])
-    target_uid = indexed_uid or resolve_uid(rtdb.reference(f"usernames/{target_username}").get())
+    # The address index answers first; the sign in record is the fallback, because the old
+    # usernames index lived in a database we no longer use.
+    target_uid = indexed_uid or uid_for_address(to_email)
 
     if not target_uid and isinstance(catch_all, str) and "@" in catch_all and _address_index_get(catch_all):
         caught = to_email
@@ -667,7 +669,7 @@ def oauth_register(payload: OAuthRegisterRequest):
     if not uris:
         raise HTTPException(status_code=400, detail="A redirect address starting with https:// is required.")
     client_id = mcp_oauth.new_client_id()
-    rtdb.reference(f"mcp_oauth_clients/{client_id}").set({
+    oauth_set("mcp_oauth_clients", client_id, {
         "clientName": (payload.client_name or "An app").strip()[:60],
         "redirectUris": uris[:10],
         "createdAt": datetime.now(timezone.utc).isoformat(),
@@ -693,7 +695,7 @@ def oauth_authorize_page(request: Request):
     q = request.query_params
     client_id = (q.get("client_id") or "").strip()
     redirect_uri = (q.get("redirect_uri") or "").strip()
-    client = rtdb.reference(f"mcp_oauth_clients/{client_id}").get()
+    client = oauth_get("mcp_oauth_clients", client_id)
     if not isinstance(client, dict):
         return Response(
             content=("<h1>Unknown app</h1><p>Start again from the app you want to connect.</p>"),
@@ -720,7 +722,7 @@ def oauth_authorize_page(request: Request):
 @router.post("/mcp/oauth/authorize")
 def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(None)):
     """The person pressed Allow, or did not. The app's name is remembered from here on."""
-    client = rtdb.reference(f"mcp_oauth_clients/{payload.client_id}").get()
+    client = oauth_get("mcp_oauth_clients", payload.client_id)
     if not isinstance(client, dict):
         raise HTTPException(status_code=400, detail="Unknown app. Start again from the app.")
     allowed_uris = client.get("redirectUris") or []
@@ -744,7 +746,7 @@ def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(
     uid = who.get("uid", "")
 
     code = mcp_oauth.new_secret(24)
-    rtdb.reference(f"mcp_oauth_codes/{mcp_oauth.hash_token(code)}").set({
+    oauth_set("mcp_oauth_codes", mcp_oauth.hash_token(code), {
         "uid": uid,
         "clientId": payload.client_id,
         "redirectUri": payload.redirect_uri,
@@ -772,17 +774,17 @@ async def oauth_token(request: Request):
         ) if raw.get(k) is not None
     })
     if payload.grant_type == "refresh_token":
-        entry = rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(payload.refresh_token)}").get()
+        entry = oauth_get("mcp_oauth_tokens", mcp_oauth.hash_token(payload.refresh_token))
         if not isinstance(entry, dict) or not entry.get("isRefresh") or mcp_oauth.is_expired(entry.get("expiresAt")):
             raise HTTPException(status_code=400, detail="That refresh token is not valid any more.")
         return _oauth_issue(entry["uid"], entry.get("clientId", ""))
 
-    code_ref = rtdb.reference(f"mcp_oauth_codes/{mcp_oauth.hash_token(payload.code)}")
-    entry = code_ref.get()
+    code_key = mcp_oauth.hash_token(payload.code)
+    entry = oauth_get("mcp_oauth_codes", code_key)
     if not isinstance(entry, dict):
         raise HTTPException(status_code=400, detail="That code is not valid any more.")
     if mcp_oauth.is_expired(entry.get("expiresAt")):
-        code_ref.delete()
+        oauth_del("mcp_oauth_codes", code_key)
         raise HTTPException(status_code=400, detail="That code has expired. Start again.")
     # The specification lets a client leave the return address out of the exchange, because it
     # already sent it when the code was made. Demanding it here is what made a real client's
@@ -792,7 +794,7 @@ async def oauth_token(request: Request):
     if entry.get("challenge") and not mcp_oauth.pkce_ok(payload.code_verifier, entry["challenge"]):
         _oauth_note(entry.get("clientId", ""), "token", False, "code check failed")
         raise HTTPException(status_code=400, detail="The code check failed.")
-    code_ref.delete()
+    oauth_del("mcp_oauth_codes", code_key)
     return _oauth_issue(entry["uid"], entry.get("clientId", ""))
 
 
@@ -801,7 +803,7 @@ async def oauth_revoke(request: Request):
     raw = await _oauth_payload(request)
     token = str(raw.get("token") or "")
     if token:
-        rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(token)}").delete()
+        oauth_del("mcp_oauth_tokens", mcp_oauth.hash_token(token))
     return {"status": "revoked"}
 
 
@@ -931,7 +933,7 @@ async def mcp_endpoint(request: Request, token: str = ""):
 
     answer = await mcp_server.handle(payload, caller)
     try:
-        last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
+        last = mcp_get(uid, "lastCall", {}) or {}
         last.update({
             "method": str((first or {}).get("method") or ""),
             "client": str(((first or {}).get("params") or {}).get("clientInfo", {}).get("name") or "")
@@ -939,7 +941,7 @@ async def mcp_endpoint(request: Request, token: str = ""):
             "answered": "none" if answer is None else "ok",
             "error": "" if answer is None or "error" not in (answer or {}) else str(answer["error"])[:120],
         })
-        rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").set(last)
+        mcp_set(uid, "lastCall", last)
     except Exception:
         pass
     if answer is None:
@@ -964,7 +966,7 @@ async def mcp_debug(token: str):
             "addressLive": False,
             "hint": "This address is not one of ours any more. Copy the one in Settings, Connections.",
         })
-    last = rtdb.reference(f"users/{user_node(uid)}/mcp/lastCall").get() or {}
+    last = mcp_get(uid, "lastCall", {}) or {}
     # Which mailbox this address reads, and what it can see. Enough to compare with what the
     # app shows, without printing the whole account id.
     seen = {}

@@ -1375,11 +1375,35 @@ def _oauth_note(client_id: str, step: str, ok: bool, detail: str = ""):
 def _oauth_base() -> str:
     return str(CONNECTOR_BASE_URL or "").rstrip("/")
 
+# ---------- the connector's OAuth records ----------
+# These lived in Realtime Database. They live in Firestore now, in three collections whose
+# document id is the hash of the token, so the raw secret is never written down.
+
+def oauth_get(kind: str, key: str):
+    try:
+        found = fs_db.collection(kind).document(key).get()
+    except Exception as error:
+        print(f"[oauth] read {kind} failed: {error}", flush=True)
+        return None
+    return (found.to_dict() or {}) if found.exists else None
+
+
+def oauth_set(kind: str, key: str, data: dict):
+    fs_db.collection(kind).document(key).set(data)
+
+
+def oauth_del(kind: str, key: str):
+    try:
+        fs_db.collection(kind).document(key).delete()
+    except Exception:
+        pass
+
+
 def _oauth_uid_for(token: str):
     """The person behind an OAuth token, or None. Only the hash is looked up."""
     if not token or len(token) < 20:
         return None
-    entry = rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(token)}").get()
+    entry = oauth_get("mcp_oauth_tokens", mcp_oauth.hash_token(token))
     if not isinstance(entry, dict):
         return None
     if mcp_oauth.is_expired(entry.get("expiresAt")):
@@ -1431,7 +1455,7 @@ def _oauth_issue(uid: str, client_id: str):
     access = mcp_oauth.new_secret(32)
     refresh = mcp_oauth.new_secret(32)
     now_iso = datetime.now(timezone.utc).isoformat()
-    rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(access)}").set({
+    oauth_set("mcp_oauth_tokens", mcp_oauth.hash_token(access), {
         "uid": uid,
         "clientId": client_id,
         "expiresAt": mcp_oauth.token_expiry(),
@@ -1439,7 +1463,7 @@ def _oauth_issue(uid: str, client_id: str):
     })
     # The refresh token is a token of its own, so it is looked up the same way. Without this
     # the quiet renewal answered "not valid", which is a sign in that never lasts.
-    rtdb.reference(f"mcp_oauth_tokens/{mcp_oauth.hash_token(refresh)}").set({
+    oauth_set("mcp_oauth_tokens", mcp_oauth.hash_token(refresh), {
         "uid": uid,
         "clientId": client_id,
         "isRefresh": True,
@@ -1888,18 +1912,14 @@ def _mcp_oauth_purge(uid: str, client_id: str = "") -> dict:
     removed = {"codes": 0, "tokens": 0}
     for node, key in (("mcp_oauth_codes", "codes"), ("mcp_oauth_tokens", "tokens")):
         try:
-            rows = rtdb.reference(node).get() or {}
-            if not isinstance(rows, dict):
-                continue
-            for entry_key, entry in list(rows.items()):
-                if not isinstance(entry, dict):
-                    continue
+            for doc in fs_db.collection(node).stream():
+                entry = doc.to_dict() or {}
                 if str(entry.get("uid") or "") != uid:
                     continue
                 entry_client = str(entry.get("client_id") or entry.get("clientId") or "")
                 if client_id and entry_client != client_id:
                     continue
-                rtdb.reference(f"{node}/{entry_key}").delete()
+                doc.reference.delete()
                 removed[key] += 1
         except Exception as error:
             print(f"[oauth] purge failed node={node} uid={uid} {error}", flush=True)
