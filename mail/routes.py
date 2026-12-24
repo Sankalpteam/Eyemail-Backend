@@ -851,7 +851,8 @@ def update_message(payload: dict, user=Depends(verify_caller)):
     if not mail_id or not isinstance(patch, dict) or not patch:
         raise HTTPException(status_code=400, detail="Nothing to change.")
 
-    allowed = {"read", "starred", "folder", "labels", "trashedFrom"}
+    # The page sends trashedAt with a move to Trash, and a null with the way back.
+    allowed = {"read", "starred", "folder", "labels", "trashedFrom", "trashedAt"}
     clean = {key: value for key, value in patch.items() if key in allowed}
     if not clean:
         raise HTTPException(status_code=400, detail="Nothing to change.")
