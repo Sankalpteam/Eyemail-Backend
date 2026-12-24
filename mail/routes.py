@@ -454,6 +454,16 @@ def _sns_signature_ok(message: dict) -> bool:
         return False
 
 
+# A small record of what Amazon has sent us, so a silent subscription can be told apart
+# from one that never arrived. No mail content is kept here.
+SES_HITS = {"count": 0, "lastType": "", "lastAt": "", "lastStatus": ""}
+
+
+@router.get("/webhook/ses/seen")
+def ses_seen():
+    return SES_HITS
+
+
 @router.post("/webhook/ses")
 async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(None)):
     """Mail that arrived at a customer's own domain, on its way into the mailbox.
@@ -469,10 +479,15 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
     expected = os.environ.get("SES_WEBHOOK_SECRET", "") or WEBHOOK_SECRET
     by_secret = bool(expected and incoming_secret and secrets.compare_digest(incoming_secret, expected))
 
+    SES_HITS["count"] += 1
+    SES_HITS["lastAt"] = datetime.now(timezone.utc).isoformat()
     try:
         body = await request.json()
     except Exception:
+        SES_HITS["lastStatus"] = "not json"
         raise HTTPException(status_code=400, detail="The notification must be JSON.")
+    if isinstance(body, dict):
+        SES_HITS["lastType"] = str(body.get("Type") or "")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="The notification must be a JSON object.")
 
