@@ -817,7 +817,7 @@ def oauth_authorize_page(request: Request):
 
 
 @router.post("/mcp/oauth/authorize")
-def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(None)):
+def oauth_authorize(payload: OAuthAuthorizeRequest, request: Request, authorization: str = Header(None)):
     """The person pressed Allow, or did not. The app's name is remembered from here on."""
     client = oauth_get("mcp_oauth_clients", payload.client_id)
     if not isinstance(client, dict):
@@ -834,13 +834,31 @@ def oauth_authorize(payload: OAuthAuthorizeRequest, authorization: str = Header(
     if not payload.allow:
         return back(error="access_denied", state=payload.state)
 
-    if not authorization or not authorization.startswith("Bearer "):
+    # The browser may already be signed in from another tab; the session cookie says so.
+    token = ""
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split("Bearer ")[1].strip()
+    if not token:
+        token = (request.cookies.get("eyemail_session") or "").strip()
+    if not token:
         raise HTTPException(status_code=401, detail="Sign in to allow an app.")
-    try:
-        who = auth.verify_id_token(authorization.split("Bearer ")[1].strip())
-    except Exception:
+
+    # Two kinds of sign in are accepted here: the session name the mailbox hands over after
+    # the Indo Account sign in, and an old Firebase token. Without the first, Allow always
+    # answered "Sign in again", because there is no Firebase session any more.
+    uid = ""
+    if token.startswith("sess_"):
+        address, held = session_access(token)
+        if held:
+            uid = uid_for_address(address) or address
+    if not uid:
+        try:
+            who = auth.verify_id_token(token)
+            uid = who.get("uid", "")
+        except Exception:
+            raise HTTPException(status_code=401, detail="Sign in again to allow an app.")
+    if not uid:
         raise HTTPException(status_code=401, detail="Sign in again to allow an app.")
-    uid = who.get("uid", "")
 
     code = mcp_oauth.new_secret(24)
     oauth_set("mcp_oauth_codes", mcp_oauth.hash_token(code), {
