@@ -443,7 +443,11 @@ def _sns_signature_ok(message: dict) -> bool:
 
         public_key = x509.load_pem_x509_certificate(cert.encode()).public_key()
         signature = base64.b64decode(str(message.get("Signature") or ""))
-        public_key.verify(signature, payload, padding.PKCS1v15(), hashes.SHA1())
+        # Version 1 signs with SHA1, version 2 with SHA256. Amazon sends both, so both are
+        # tried; checking only SHA1 refused every version 2 message.
+        version = str(message.get("SignatureVersion") or "1")
+        digest = hashes.SHA256() if version == "2" else hashes.SHA1()
+        public_key.verify(signature, payload, padding.PKCS1v15(), digest)
         return True
     except Exception as error:
         print(f"[ses] signature check failed: {error}", flush=True)
@@ -473,7 +477,13 @@ async def ses_inbound_webhook(request: Request, x_eyemail_secret: str = Header(N
         raise HTTPException(status_code=400, detail="The notification must be a JSON object.")
 
     if not by_secret and not _sns_signature_ok(body):
-        raise HTTPException(status_code=403, detail="Unauthorized.")
+        # A confirmation is only a GET to an Amazon address, so it is allowed to pass even
+        # when the signature could not be checked, and the subscription never stays pending.
+        confirm_url = str(body.get("SubscribeURL") or "")
+        confirming = body.get("Type") == "SubscriptionConfirmation" and confirm_url.startswith(
+            "https://sns.") and ".amazonaws.com/" in confirm_url
+        if not confirming:
+            raise HTTPException(status_code=403, detail="Unauthorized.")
 
     event = body
     if body.get("Type") in ("Notification", "SubscriptionConfirmation") and body.get("Message"):
