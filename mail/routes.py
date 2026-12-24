@@ -423,13 +423,15 @@ def _sns_signature_ok(message: dict) -> bool:
         fields = ["Message", "MessageId", "Subject", "Timestamp", "TopicArn", "Type"]
     else:
         fields = ["Message", "MessageId", "SubscribeURL", "Timestamp", "Token", "TopicArn", "Type"]
+    # Amazon signs the fields one after another, each as "Name\nValue\n", with nothing
+    # between them. An extra newline between fields breaks the signature.
     lines = []
     for name in fields:
         value = message.get(name)
         if value is None and name == "Subject":
             continue
         lines.append(f"{name}\n{value}\n")
-    payload = "\n".join(lines).encode("utf-8")
+    payload = "".join(lines).encode("utf-8")
 
     cert_url = str(message.get("SigningCertURL") or "")
     if not cert_url.startswith("https://sns.") or not cert_url.endswith(".amazonaws.com/") and ".amazonaws.com/" not in cert_url:
@@ -451,6 +453,7 @@ def _sns_signature_ok(message: dict) -> bool:
         return True
     except Exception as error:
         print(f"[ses] signature check failed: {error}", flush=True)
+        SES_HITS["lastStatus"] = f"signature error: {str(error)[:80]}"
         return False
 
 
