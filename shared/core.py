@@ -1561,6 +1561,11 @@ from mcp import server as mcp_server
 from mcp.auth import Caller, new_token, token_key
 
 def _mcp_mails(uid: str, folder: str, limit: int):
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        rows, _total = mail_store.list_messages(uid, folder, limit)
+        return rows
     coll = fs_db.collection("users").document(uid).collection("emails")
     out = []
     for doc in coll.where("folder", "==", folder).stream():
@@ -1579,6 +1584,11 @@ def _mcp_recent(uid: str, page: int = MCP_SCAN_PAGE):
     busy app expensive. A page is enough to answer "mail from my bank this month", and it
     costs the same whether the mailbox holds fifty mails or fifty thousand.
     """
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        rows, _total = mail_store.list_messages(uid, "all", page)
+        return rows
     coll = fs_db.collection("users").document(uid).collection("emails")
     out = []
     try:
@@ -1598,6 +1608,10 @@ def _mcp_recent(uid: str, page: int = MCP_SCAN_PAGE):
         return out
 
 def _mcp_search(uid: str, query: str, limit: int):
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        return mail_store.search(uid, query, limit)
     hits = []
     for data in _mcp_recent(uid):
         blob = " ".join(str(data.get(k, "")) for k in ("subject", "body", "from", "fromName", "to")).lower()
@@ -1606,6 +1620,15 @@ def _mcp_search(uid: str, query: str, limit: int):
     return hits[:limit]
 
 def _mcp_mail(uid: str, mail_id: str):
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        mail = mail_store.get_message(uid, mail_id)
+        if mail is None:
+            return None
+        mail["subject"] = _decode_words(str(mail.get("subject") or ""))
+        mail["body"] = _decode_words(str(mail.get("body") or ""))
+        return mail
     doc = fs_db.collection("users").document(uid).collection("emails").document(mail_id).get()
     if not doc.exists:
         return None

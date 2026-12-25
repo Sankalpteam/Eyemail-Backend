@@ -1,6 +1,8 @@
 """The routes of one side. Shared helpers come from core; nothing here is imported by
 the other side, so a change on one side cannot break the other."""
 
+import uuid
+
 from fastapi import APIRouter, File, Request, UploadFile
 
 from shared.core import *  # noqa: F401,F403  the shared helpers and settings
@@ -173,7 +175,9 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
     msg_size = len(body.encode("utf-8")) + len(subject.encode("utf-8")) + 256 + files_size
 
     def store_message(owner_uid: str, folder: str, is_read: bool, recipient: str, files_for=None):
-        written = fs_db.collection("users").document(owner_uid).collection("emails").add({
+        from mailstore import adapter as mail_store
+
+        doc = {
             "from": sender_email,
             "fromName": sender_name,
             "to": recipient,
@@ -190,9 +194,16 @@ def send_email(payload: SendEmailRequest, user=Depends(verify_caller)):
             "createdAt": now_iso,
             # Kept beside the mail, so the reader can show them and a delete can free them.
             "attachments": files if files_for is None else files_for,
-        })
+        }
+        if mail_store.enabled():
+            doc["id"] = uuid.uuid4().hex[:20]
+            mail_store.add_message(owner_uid, doc, device="send")
+            print(f"[send] r2 stored {folder} for {owner_uid} as {doc['id']}", flush=True)
+            return doc["id"]
+        written = fs_db.collection("users").document(owner_uid).collection("emails").add(doc)
         # Say where it went: the mailbox is read by the same uid, so a mismatch shows here.
         print(f"[send] stored {folder} for {owner_uid} as {written[1].id}", flush=True)
+        return written[1].id
 
     # Same rule for the sender: old Trash is emptied before the mailbox is called full.
     try:
@@ -348,6 +359,23 @@ def delete_messages(payload: DeleteMessagesRequest, user=Depends(verify_caller))
     if len(ids) > 100:
         raise HTTPException(status_code=400, detail="Delete at most 100 messages at a time.")
 
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        freed = 0
+        deleted = 0
+        for message_id in ids:
+            _month, mail = mail_store.store().read_one(uid, message_id)
+            if mail is None:
+                continue
+            freed += int(mail.get("length") or 0)
+            freed += len(str(mail.get("subject") or "").encode()) + 256
+            mail_store.remove_message(uid, message_id)
+            deleted += 1
+        if freed:
+            storage_add(uid, -freed)
+        return {"status": "deleted", "deleted": deleted, "freedBytes": freed}
+
     coll = fs_db.collection("users").document(uid).collection("emails")
     freed = 0
     deleted = 0
@@ -375,6 +403,20 @@ def delete_messages(payload: DeleteMessagesRequest, user=Depends(verify_caller))
 def empty_trash(user=Depends(verify_caller)):
     """Delete everything in Trash and give the space back."""
     uid = user["uid"]
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        rows, _total = mail_store.list_messages(uid, "trash", 1000)
+        freed = 0
+        deleted = 0
+        for row in rows:
+            freed += len(str(row.get("subject") or "").encode()) + 256
+            if mail_store.remove_message(uid, row["id"]):
+                deleted += 1
+        if freed:
+            storage_add(uid, -freed)
+        return {"status": "emptied", "deleted": deleted, "freedBytes": freed}
+
     coll = fs_db.collection("users").document(uid).collection("emails")
 
     try:
@@ -785,7 +827,7 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
     score, reasons = spam_score(subject, body)
     target_folder = "spam" if score >= SPAM_THRESHOLD else "inbox"
 
-    stored_ref = fs_db.collection("users").document(target_uid).collection("emails").add({
+    inbound_doc = {
         "from": sender_email,
         "fromName": sender_name or sender_email,
         "to": to_email,
@@ -802,7 +844,17 @@ async def inbound_email_webhook(request: Request, x_webhook_secret: str = Header
         "createdAt": now_iso,
         **({"spamScore": score, "spamReasons": reasons} if target_folder == "spam" else {}),
         **({"truncated": True} if truncated else {}),
-    })
+        }
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        inbound_doc["id"] = uuid.uuid4().hex[:20]
+        mail_store.add_message(target_uid, inbound_doc, device="inbound")
+        stored_ref = type("Stored", (), {"id": inbound_doc["id"]})()
+        print(f"[inbound] r2 stored for {target_uid} as {inbound_doc['id']}", flush=True)
+    else:
+        stored_ref = fs_db.collection("users").document(target_uid).collection("emails").add(inbound_doc)
+
     storage_add(target_uid, msg_size)
     _fresh = read_profile(target_uid) or {}
     _fresh["storageUsedBytes"] = int(_fresh.get("storageUsedBytes", 0) or 0) + msg_size
@@ -1062,6 +1114,29 @@ def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(ver
     rows.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
     print(f"[messages] {uid} folder={wanted} found={len(rows)}", flush=True)
     return {"folder": wanted, "total": len(rows), "messages": rows[:take]}
+
+
+@router.get("/api/messages/{mail_id}")
+def get_one_message(mail_id: str, user=Depends(verify_caller)):
+    """One mail with its body, read out of the pack on R2.
+
+    With the mail store on R2 the list carries headers only, so the reader asks for the
+    body when a mail is opened: one byte range, not the whole month.
+    """
+    uid = user["uid"]
+    from mailstore import adapter as mail_store
+
+    if not mail_store.enabled():
+        raise HTTPException(status_code=404, detail="The mail store is not switched on.")
+
+    try:
+        mail = mail_store.get_message(uid, mail_id)
+    except Exception as error:
+        print(f"[messages] r2 one failed uid={uid} id={mail_id}: {error}", flush=True)
+        raise HTTPException(status_code=503, detail="That mail could not be read just now.")
+    if mail is None:
+        raise HTTPException(status_code=404, detail="That mail was not found.")
+    return {"message": mail}
 
 
 @router.post("/api/messages/update")
