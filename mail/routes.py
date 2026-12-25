@@ -1032,6 +1032,19 @@ def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(ver
         wanted = "inbox"
     take = max(1, min(int(limit_count or 50), 200))
 
+    # With MAIL_STORE=r2 the mailbox is read from the pack index, one read a month,
+    # instead of one read for every mail.
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        try:
+            rows, total = mail_store.list_messages(uid, wanted, take)
+        except Exception as error:
+            print(f"[messages] r2 read failed for {uid}: {error}", flush=True)
+            raise HTTPException(status_code=503, detail="The mailbox could not be read just now.")
+        print(f"[messages] r2 {uid} folder={wanted} found={total}", flush=True)
+        return {"folder": wanted, "total": total, "messages": rows}
+
     rows = []
     try:
         coll = fs_db.collection("users").document(uid).collection("emails")
@@ -1070,6 +1083,20 @@ def update_message(payload: dict, user=Depends(verify_caller)):
     clean = {key: value for key, value in patch.items() if key in allowed}
     if not clean:
         raise HTTPException(status_code=400, detail="Nothing to change.")
+    from mailstore import adapter as mail_store
+
+    if mail_store.enabled():
+        device = str((payload or {}).get("device") or "server")
+        try:
+            if not mail_store.patch_message(uid, mail_id, clean, device):
+                raise HTTPException(status_code=404, detail="That mail was not found.")
+        except HTTPException:
+            raise
+        except Exception as error:
+            print(f"[messages] r2 update failed uid={uid} id={mail_id}: {error}", flush=True)
+            raise HTTPException(status_code=503, detail="The mail could not be changed just now.")
+        return {"status": "updated", "id": mail_id}
+
     try:
         ref = fs_db.collection("users").document(uid).collection("emails").document(mail_id)
         ref.update(clean)
