@@ -143,7 +143,11 @@ class R2MailStore:
         stamp = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%S%f")
         key = self._key(uid, "events", month, _safe(device), f"{stamp}-{uuid.uuid4().hex[:6]}.jsonl")
         event = dict(event)
-        event.setdefault("time", datetime.datetime.utcnow().isoformat() + "Z")
+        # "at" is when the change was made, and it is what orders the events. "time" is the
+        # mail's own date, which for an arriving mail is earlier than the moment it is filed:
+        # ordering by "time" would put a later change before the mail it changes.
+        event["at"] = datetime.datetime.utcnow().isoformat() + "Z"
+        event.setdefault("time", event["at"])
         event.setdefault("device", device)
         self._put(key, (json.dumps(event, separators=(",", ":")) + "\n").encode(), only_if_new=True)
         return key
@@ -159,7 +163,7 @@ class R2MailStore:
                 line = line.strip()
                 if line:
                     events.append((key, json.loads(line)))
-        events.sort(key=lambda pair: (pair[1].get("time", ""), pair[1].get("device", "")))
+        events.sort(key=lambda pair: (pair[1].get("at", pair[1].get("time", "")), pair[1].get("device", "")))
         return events
 
     # ---------- headers index ----------
