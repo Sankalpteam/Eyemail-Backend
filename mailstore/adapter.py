@@ -138,3 +138,24 @@ def compact(uid: str, month: str = None):
     for name in months:
         removed += store().compact(uid, name)
     return removed
+
+
+def all_mailboxes():
+    """Every mailbox that has mail in the bucket, read from the key prefixes."""
+    client = store().client
+    prefix = store().prefix + "/"
+    uids = []
+    token = None
+    while True:
+        kwargs = {"Bucket": store().bucket, "Prefix": prefix, "Delimiter": "/"}
+        if token:
+            kwargs["ContinuationToken"] = token
+        answer = client.list_objects_v2(**kwargs)
+        for item in answer.get("CommonPrefixes") or []:
+            uid = item["Prefix"][len(prefix):].strip("/")
+            if uid:
+                uids.append(uid)
+        if not answer.get("IsTruncated"):
+            break
+        token = answer.get("NextContinuationToken")
+    return uids

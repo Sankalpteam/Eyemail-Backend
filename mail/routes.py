@@ -1069,6 +1069,33 @@ async def oauth_revoke(request: Request):
     return {"status": "revoked"}
 
 
+@router.post("/api/internal/compact-mail")
+def compact_mail(x_api_key: str = Header(None)):
+    """Folds each mailbox's events into its headers index and builds the search index.
+
+    Called by Cloud Scheduler. Without this the search index never exists and the event
+    files keep growing.
+    """
+    if not INTERNAL_API_SECRET or not x_api_key or not secrets.compare_digest(x_api_key, INTERNAL_API_SECRET):
+        raise HTTPException(status_code=403, detail="Not allowed.")
+
+    from mailstore import adapter as mail_store
+
+    if not mail_store.enabled():
+        return {"status": "off", "mailboxes": 0, "eventsRemoved": 0}
+
+    done = 0
+    removed = 0
+    for uid in mail_store.all_mailboxes():
+        try:
+            removed += mail_store.compact(uid)
+            done += 1
+        except Exception as error:
+            print(f"[compact] {uid} failed: {error}", flush=True)
+    print(f"[compact] mailboxes={done} eventsRemoved={removed}", flush=True)
+    return {"status": "ok", "mailboxes": done, "eventsRemoved": removed}
+
+
 @router.get("/api/messages")
 def list_messages(folder: str = "inbox", limit_count: int = 50, user=Depends(verify_caller)):
     """The mailbox, read on the server, for the caller only.
